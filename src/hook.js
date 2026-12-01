@@ -84,18 +84,18 @@ export function logError(repo, e) {
  * EAGAIN. Read asynchronously to EOF instead, with a generous timeout.
  */
 export function readStdin(timeoutMs = Number(process.env.AGENT_CTRLZ_STDIN_TIMEOUT_MS) || 10000) {
-  if (process.stdin.isTTY) return Promise.resolve('');
+  if (process.stdin.isTTY) return Promise.resolve({ text: '', timedOut: false });
   return new Promise((resolve) => {
     const chunks = [];
     let done = false;
-    const finish = () => {
+    const finish = (timedOut = false) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       process.stdin.destroy();
-      resolve(Buffer.concat(chunks).toString('utf8'));
+      resolve({ text: Buffer.concat(chunks).toString('utf8'), timedOut });
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(() => finish(true), timeoutMs);
     process.stdin.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
     process.stdin.on('end', finish);
     process.stdin.on('error', finish);
@@ -111,7 +111,23 @@ export function readStdin(timeoutMs = Number(process.env.AGENT_CTRLZ_STDIN_TIMEO
  */
 export async function runHookCli(agent) {
   let payload = null;
-  const raw = await readStdin();
+  const { text: raw, timedOut } = await readStdin();
+  let complete = false;
+  try {
+    JSON.parse(raw);
+    complete = raw.trim() !== '';
+  } catch {
+    complete = false;
+  }
+  if (timedOut && !complete) {
+    // The agent never finished sending the event: we can't know the folder
+    // or event for sure, so no checkpoint. Say so instead of exiting quietly.
+    const msg = `no complete hook payload within the stdin timeout (${raw.length} bytes read); no checkpoint written`;
+    process.stderr.write(`agent-ctrlz: ${msg}\n`);
+    logUnreadable(raw, new Error(msg));
+    process.stdout.write(hookStdout(agent));
+    return 1;
+  }
   try {
     payload = raw.trim() ? JSON.parse(raw) : {};
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};

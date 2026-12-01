@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { makeRepo, write, read, exists, g, tmpDir, cli, ROOT } from './helpers.js';
-import { openRepo, listCheckpoints } from '../src/repo.js';
+import { openRepo, listCheckpoints, snapshot } from '../src/repo.js';
 import { handleHook } from '../src/hook.js';
 import { cmdUndo, cmdRedo } from '../src/commands.js';
 import { installHooks, shQuote } from '../src/init.js';
@@ -286,4 +286,112 @@ test('hook does not hang when the agent never closes stdin', { ...T, skip: proce
   assert.equal(code, 0);
   assert.ok(Date.now() - started < 15000, 'hook hung waiting for stdin');
   assert.equal(listCheckpoints(openRepo(dir)).length, 1);
+});
+
+test('a lock left by a process that no longer exists does not block redo', T, async () => {
+  const dir = makeRepo();
+  turn(dir, 'x', () => write(dir, 'x.txt', 'x\n'));
+  const repo = openRepo(dir);
+  // Find a PID that is not running.
+  let dead = 4194000;
+  for (;;) {
+    try {
+      process.kill(dead, 0);
+      dead--;
+    } catch (e) {
+      if (e.code === 'ESRCH') break;
+      dead--;
+    }
+  }
+  fs.mkdirSync(repo.stateDir, { recursive: true });
+  fs.writeFileSync(path.join(repo.stateDir, 'apply.lock'), JSON.stringify({ pid: dead, time: Date.now() }));
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.equal(r.code, 0, r.output);
+  assert.equal(exists(dir, 'x.txt'), false);
+});
+
+test('the final check refuses when a file changes after it was saved', T, async () => {
+  const { plan, verifyRecoverable } = await import('../src/restore.js');
+  const { snapshot } = await import('../src/repo.js');
+  const dir = makeRepo();
+  turn(dir, 'edit', () => write(dir, 'src/app.js', 'agent\n'));
+  const repo = openRepo(dir);
+  const target = listCheckpoints(repo).find((c) => c.kind === 'turn-start').tree;
+  const snap = snapshot(repo);
+  const p = plan(repo, snap.tree, target);
+  assert.deepEqual(verifyRecoverable(repo, snap.tree, p), []);
+  write(dir, 'src/app.js', 'agenT\n'); // same size, different bytes
+  assert.deepEqual(verifyRecoverable(repo, snap.tree, p), ['src/app.js (changed after it was saved)']);
+  write(dir, 'src/new.log', 'x'); // not part of the plan: irrelevant
+  write(dir, 'src/app.js', 'agent\n');
+  assert.deepEqual(verifyRecoverable(repo, snap.tree, p), []);
+});
+
+test('undo leaves files inside a nested repo alone and says so', T, async () => {
+  const dir = makeRepo();
+  write(dir, 'scratch/notes.txt', 'v1\n');
+  turn(dir, 'agent edits notes, then git-inits scratch', () => {
+    write(dir, 'scratch/notes.txt', 'v2\n');
+    g(path.join(dir, 'scratch'), 'init', '-q');
+    write(dir, 'top.txt', 'top\n');
+  });
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.equal(r.code, 0, r.output);
+  assert.match(r.output, /Not touching 1 path\(s\)/);
+  assert.match(r.output, /scratch\/notes\.txt\s+\(inside the nested git repo scratch\)/);
+  assert.equal(read(dir, 'scratch/notes.txt'), 'v2\n');
+  assert.equal(exists(dir, 'top.txt'), false);
+});
+
+test('hook reports a payload that never completes (exit 1, one stderr line)', { ...T, skip: process.platform === 'win32' }, async () => {
+  const dir = makeRepo();
+  const { spawn } = await import('node:child_process');
+  const res = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'hook', 'claude'], {
+      cwd: dir,
+      env: { ...process.env, AGENT_CTRLZ_STDIN_TIMEOUT_MS: '300' },
+    });
+    let errOut = '';
+    p.stderr.on('data', (d) => (errOut += d));
+    p.stdin.write('{"hook_event_name": "UserPromptSubmit", "cwd": '); // never finished
+    p.on('close', (code) => resolve({ code, errOut }));
+  });
+  assert.equal(res.code, 1);
+  assert.match(res.errOut, /no complete hook payload/);
+  assert.equal(listCheckpoints(openRepo(dir)).length, 0);
+});
+
+test('list | head does not crash with EPIPE', { ...T, skip: process.platform === 'win32' }, () => {
+  const dir = makeRepo();
+  for (let i = 0; i < 40; i++) turn(dir, `turn ${i}`, () => write(dir, 'n.txt', `${i}\n`));
+  const r = spawnSync('sh', ['-c', `"${process.execPath}" "${path.join(ROOT, 'bin', 'agent-ctrlz.js')}" list --limit 40 | head -1`], {
+    cwd: dir,
+    encoding: 'utf8',
+  });
+  assert.equal(r.status, 0);
+  assert.doesNotMatch(r.stderr, /EPIPE|at /);
+});
+
+test('temp index files from killed runs are cleaned up', T, () => {
+  const dir = makeRepo();
+  const repo = openRepo(dir);
+  fs.mkdirSync(repo.stateDir, { recursive: true });
+  const stale = path.join(repo.stateDir, 'index.4194303.deadbeef');
+  fs.writeFileSync(stale, 'x');
+  snapshot(repo);
+  assert.equal(fs.existsSync(stale), false);
+});
+
+test('a re-added worktree with the same name gets a new timeline; a moved one keeps it', T, () => {
+  const dir = makeRepo();
+  const base = tmpDir();
+  const wt = path.join(base, 'feature');
+  g(dir, 'worktree', 'add', '-q', '-b', 'a', wt);
+  const k1 = openRepo(wt).refPrefix;
+  const moved = path.join(base, 'feature-moved');
+  g(dir, 'worktree', 'move', wt, moved);
+  assert.equal(openRepo(moved).refPrefix, k1);
+  g(dir, 'worktree', 'remove', '--force', moved);
+  g(dir, 'worktree', 'add', '-q', '-b', 'b', wt);
+  assert.notEqual(openRepo(wt).refPrefix, k1);
 });
