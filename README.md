@@ -27,8 +27,9 @@ Undo to the state before turn #1 (0s ago, claude): "tidy up the api module and u
   restore  README.md
   create   src/api.js
   delete   src/users.js
-Files ignored by .gitignore are not touched.
+Files ignored by .gitignore that are in no checkpoint are not touched.
 
+Your previous files were saved as a checkpoint (id 5); `npx agent-ctrlz restore 5` brings them back.
 Done. npx agent-ctrlz redo puts it back.
 ```
 
@@ -44,8 +45,8 @@ Use your agent as normal. Then:
 
 ```sh
 npx agent-ctrlz list     # turns, newest first: when, files changed, the prompt
-npx agent-ctrlz undo     # put the files back to before the last turn
-npx agent-ctrlz undo 3   # or before the turn 3 back
+npx agent-ctrlz undo     # put the files back to before the last turn (again: one more back)
+npx agent-ctrlz undo 3   # or to before turn #3 in the list
 npx agent-ctrlz redo     # changed your mind
 npx agent-ctrlz diff 2   # what turn 2 changed
 ```
@@ -58,18 +59,20 @@ No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It sa
 | --- | --- |
 | `init [--agent claude,codex,gemini\|all] [--global] [--remove] [--dry-run]` | Installs (or removes) the hooks. By default it sets up each agent whose config folder (`~/.claude`, `~/.codex`, `~/.gemini`) exists, for this repo only. `--global` installs for all your repos. Settings files are backed up first. |
 | `list [--all] [--limit N]` | Turns, newest first. `--all` shows every checkpoint with its id. |
-| `undo [n]` | Restores the files to how they were before turn `n` (default 1). Shows what will change and asks first. Running it again steps further back. |
+| `undo [n]` | Restores the files to how they were before turn `#n` as numbered by `list`. With no number it steps back one turn from where you are, so running it again goes further back. Shows what will change and asks first. |
 | `redo` | Reverses the last undo. |
 | `diff [n] [--stat]` | The patch for turn `n`. |
 | `restore <id>` | Restores any checkpoint from `list --all`. |
 | `prune [--keep N]` | Deletes checkpoints older than the newest `N` turns (default 50). |
 | `watch [--interval ms] [--quiet ms]` | Hook-free mode: one turn per burst of file changes. |
 
-`undo`, `redo`, `restore` and `prune` ask before changing anything. `--yes` skips the question and `--dry-run` only shows the plan. With no terminal attached and no `--yes`, they print the plan and change nothing.
+`undo`, `redo`, `restore` and `prune` ask before changing anything. `--yes` skips the question and `--dry-run` only shows the plan. With no terminal attached and no `--yes`, they print the plan and change nothing. If files change while the question is on screen, nothing is applied and you're asked to run it again.
+
+`undo`, `redo` and `restore` refuse to replace a folder with a file when that folder holds files that are in no checkpoint (ignored files) or a nested git repo. `--force` lets them go ahead for ignored files, after saving them in the safety checkpoint. Nested repos are never touched.
 
 ## How it works
 
-- **Snapshots** are made with a private temporary index (`GIT_INDEX_FILE`), `git add --all` and `git write-tree`, then stored as a parentless commit under `refs/agent-ctrlz/<worktree>/<n>`. Your branch, `HEAD`, index and staged changes are never touched. Untracked files are included and `.gitignore` is respected. The prompt, agent and time go in the commit message.
+- **Snapshots** are made with agent-ctrlz's own index file in `.git/agent-ctrlz/` (via `GIT_INDEX_FILE`), `git add --all` and `git write-tree`, then stored as a parentless commit under `refs/agent-ctrlz/<worktree>/<n>`. Your branch, `HEAD`, index and staged changes are never touched. Untracked files are included and `.gitignore` is respected, but a file that was in an earlier snapshot, or that you track, stays in the snapshots even if a later `.gitignore` change ignores it. Bytes are stored raw: no line-ending conversion or clean/smudge filters. The prompt, agent and time go in the commit message.
 - **Hooks**: each turn gets a checkpoint when the prompt is submitted and another when the agent stops.
 
   | agent | file written by `init` | events |
@@ -78,8 +81,8 @@ No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It sa
   | Codex CLI | `.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) | `UserPromptSubmit`, `Stop` |
   | Gemini CLI | `.gemini/settings.json` (or `~/.gemini/settings.json`) | `BeforeAgent`, `AfterAgent` |
 
-  The hook reads the JSON event on stdin and always exits 0. It prints nothing (or `{}` for Gemini CLI, which wants JSON), so nothing gets added to the model's context. Measured on Linux, one hook run took about 0.1 s in a small repo and 0.3 s in a 20,000-file repo.
-- **Undo** compares the current tree with the target tree and only writes the files that differ. It uses `git checkout-index` from another temporary index, so file modes and symlinks come back too. It deletes files the agent created and removes any directories left empty. Before changing anything it checkpoints the current state, which is what makes `redo` possible.
+  The hook reads the JSON event on stdin and prints nothing (or `{}` for Gemini CLI, which wants JSON), so nothing gets added to the model's context. It exits 0, or 1 with a one-line message if a checkpoint could not be written, which Claude Code and Gemini CLI document as a non-blocking error. It never exits 2, so it can't block a prompt. On a busy shared Linux machine the median hook run took 0.4 s in a small repo and 0.6 s in a 20,000-file repo. The first run in a repo is slower (1.2 s for the 20,000 files) because it hashes every file once.
+- **Undo** compares the current tree with the target tree and only writes the files that differ. It uses `git checkout-index` from another temporary index, so file modes and symlinks come back too. It deletes files the agent created and removes directories left empty (but not empty directories that existed at the target time). It doesn't delete a file that the target state's `.gitignore` would have ignored. Before changing anything it saves the current state, including any ignored file it is about to overwrite, as a checkpoint. That's what makes `redo` possible. Files changed after the agent's last turn (probably your own edits) are flagged in the plan.
 - **Not a git repo?** agent-ctrlz refuses and tells you to run `git init`. There's no hidden shadow repo, because without a `.gitignore` you'd end up snapshotting `node_modules` and build output.
 
 Docs the hook formats were checked against (December 2026): [Claude Code hooks](https://code.claude.com/docs/en/hooks), [Codex hooks](https://developers.openai.com/codex/hooks), [Gemini CLI hooks](https://geminicli.com/docs/hooks/).
@@ -88,15 +91,18 @@ Docs the hook formats were checked against (December 2026): [Claude Code hooks](
 
 - **Only files, not git history or chat.** If the agent commits, switches branch or stages files, undo doesn't reverse that. It only restores working-tree files. It doesn't rewind the conversation either.
 - **Ignored files are invisible.** If an agent edits or deletes a `.gitignore`d file (`.env`, say), undo can't bring it back. Ignored files the agent creates are left in place.
-- **Nested git repos and submodules are skipped.**
+- **Undo restores the whole tree, your edits included.** Files you changed after the agent's turn are flagged in the plan and saved first. But redo is all or nothing: getting your edits back also brings back the agent's changes. To get just one file back, use `restore <id>` and copy the file, or run `git show <tree>:<path>`.
+- **Nested git repos and submodules are skipped.** A nested repo with no commits, or a file git can't read, is left out of the snapshot, and the checkpoint records it as skipped.
+- **Byte-exact restores need git 2.40+** when `.gitattributes` sets line endings or filters (agent-ctrlz turns them off with `GIT_ATTR_SOURCE`, which older git ignores). Rules in `.git/info/attributes` still apply. git 2.26+ is needed overall.
 - **One timeline per work tree.** If two agents work in the same folder, undoing to before one agent's turn also undoes whatever the other one did after it. Linked `git worktree`s each get their own timeline.
 - **Disk use.** Every changed file is stored as a git object, large untracked files included. `prune` deletes old checkpoints, and git reclaims the space at its next `gc` (by default it keeps unreachable objects for 2 weeks).
-- **Visible in `git log --all`.** Tools that show every ref (`git log --all`, `gitk --all`, some GUIs) will show the `refs/agent-ctrlz/*` commits. To remove everything: `npx agent-ctrlz init --remove`, then `git for-each-ref --format='delete %(refname)' refs/agent-ctrlz | git update-ref --stdin`.
+- **Visible in `git log --all`.** Tools that show every ref (`git log --all`, `gitk --all`, some GUIs) will show the `refs/agent-ctrlz/*` commits. To remove everything: `npx agent-ctrlz init --remove` (add `--global` if you installed with it), then `git for-each-ref --format='delete %(refname)' refs/agent-ctrlz | git update-ref --stdin`.
 - **Tested against the documented hook formats, not live agents.** The tests run the installed hook command through a shell with stdin payloads shaped like the docs show. I haven't run them inside real Claude Code, Codex or Gemini CLI sessions.
 - **Codex runs new hooks only after you trust them:** open `/hooks` in Codex and approve them. Gemini CLI also warns before running new project hooks.
 - **Not wired up yet:** opencode (its current plugin API, `Plugin.define` and `ctx.session.hook("prompt")`, doesn't document the prompt event's fields) and Cursor. Use `watch` for these for now.
 - **`watch` polls** (every 1 s by default). Edits that land inside one quiet window (2 s) count as one turn. Don't run `watch` and hooks together, or every turn gets recorded twice.
 - **`npx` startup cost.** If `init` runs from the npx cache, the hook command is `npx -y agent-ctrlz@<version> ...`, which adds npx's startup time to every prompt. Run `npm i -g agent-ctrlz` and then `agent-ctrlz init`, and the hook points straight at the installed file instead.
+- **`init` edits a few files.** For Claude Code in project scope, it adds `/.claude/settings.local.json` to `.git/info/exclude` so the file stays out of commits. Backups of edited settings go to `.git/agent-ctrlz/backups/`, or next to the file with `--global`.
 - Tested on Linux and macOS. Not tested on Windows.
 
 ## Related
