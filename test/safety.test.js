@@ -209,3 +209,33 @@ test('the hook command written by init works when the package lives under a path
   assert.equal(r.status, 0, `${cmd}\n${r.stderr}`);
   assert.equal(listCheckpoints(openRepo(dir)).length, 1);
 });
+
+test('files changed while the plan is on screen: nothing is applied and the user is told', T, async () => {
+  const dir = makeRepo();
+  turn(dir, 'agent edit', () => write(dir, 'src/app.js', 'console.log("agent");\n'));
+  const o = process.stdout.write;
+  const e = process.stderr.write;
+  let edited = false;
+  const buf = [];
+  process.stdout.write = (s) => {
+    buf.push(String(s));
+    if (!edited && /will change/.test(String(s))) {
+      edited = true;
+      write(dir, 'late.txt', 'written while the prompt was open\n');
+    }
+    return true;
+  };
+  process.stderr.write = (s) => (buf.push(String(s)), true);
+  let code;
+  try {
+    code = await cmdUndo({ cwd: dir, yes: true });
+  } finally {
+    process.stdout.write = o;
+    process.stderr.write = e;
+  }
+  assert.equal(code, 1);
+  assert.match(buf.join(''), /Files changed while waiting/);
+  assert.equal(read(dir, 'src/app.js'), 'console.log("agent");\n');
+  assert.equal(read(dir, 'late.txt'), 'written while the prompt was open\n');
+  assert.equal(listCheckpoints(openRepo(dir)).filter((c) => c.kind === 'undo').length, 0);
+});
