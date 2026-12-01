@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [18, 20, 22]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: git --version
+      - run: npm test
+      - name: Pack and run the packed CLI
+        run: |
+          npm pack
+          mkdir -p /tmp/smoke && cd /tmp/smoke && git init -q
+          npx --yes "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz --version

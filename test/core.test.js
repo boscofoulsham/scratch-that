@@ -52,11 +52,25 @@ test('snapshot includes untracked files, skips ignored ones, leaves index/HEAD a
 
 test('snapshot sees a same-size edit made in the same second (racy git)', () => {
   const dir = makeRepo();
+  // Make the stat check deterministic: compare only mtime (seconds) and size.
+  g(dir, 'config', 'core.checkStat', 'minimal');
+  g(dir, 'config', 'core.trustctime', 'false');
+  const T = new Date((Math.floor(Date.now() / 1000) - 100) * 1000);
+  const file = path.join(dir, 'src/app.js');
+  fs.utimesSync(file, T, T);
+  g(dir, 'update-index', '--refresh');
+  // The index was written in the same second as the file: git treats the
+  // entry as "racily clean" and re-reads the file instead of trusting stat.
+  const index = path.join(dir, '.git', 'index');
+  fs.utimesSync(index, T, T);
+
   const repo = openRepo(dir);
   const t1 = snapshotTree(repo);
   write(dir, 'src/app.js', 'console.log("v2");\n'); // same length as v1
+  fs.utimesSync(file, T, T); // same second too
   const t2 = snapshotTree(repo);
-  assert.notEqual(t1, t2);
+  assert.notEqual(t1, t2, 'same-size, same-second edit was missed');
+  assert.match(g(dir, 'cat-file', '-p', `${t2}:src/app.js`), /v2/);
 });
 
 test('works in a repo with no commits yet, and an empty one', () => {
