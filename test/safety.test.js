@@ -395,3 +395,28 @@ test('a re-added worktree with the same name gets a new timeline; a moved one ke
   g(dir, 'worktree', 'add', '-q', '-b', 'b', wt);
   assert.notEqual(openRepo(wt).refPrefix, k1);
 });
+
+test('a write that sneaks in after the last re-check is caught by the final byte check', { ...T, skip: process.platform === 'win32' }, async () => {
+  const dir = makeRepo();
+  turn(dir, 'edit', () => write(dir, 'src/app.js', 'agent\n'));
+  // A git shim that edits the file while the safety checkpoint is being
+  // written (after the post-prompt re-check, before anything is applied).
+  const shim = tmpDir();
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(
+    path.join(shim, 'git'),
+    `#!/bin/sh\ncase "$*" in *commit-tree*) printf 'RACE\\n' > "${path.join(dir, 'src/app.js')}";; esac\nexec "${realGit}" "$@"\n`,
+  );
+  fs.chmodSync(path.join(shim, 'git'), 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shim}${path.delimiter}${oldPath}`;
+  let r;
+  try {
+    r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  } finally {
+    process.env.PATH = oldPath;
+  }
+  assert.equal(r.code, 1, r.output);
+  assert.match(r.output, /src\/app\.js \(changed after it was saved\)/);
+  assert.equal(read(dir, 'src/app.js'), 'RACE\n');
+});
