@@ -84,7 +84,7 @@ test('cli: empty history and too-far undo are explained', () => {
   });
   const far = cli(['undo', '5', '-y'], { cwd: dir });
   assert.equal(far.code, 1);
-  assert.match(far.stderr, /only 1 recorded/);
+  assert.match(far.stderr, /only 1 turn\(s\) recorded/);
 });
 
 test('cli: -C runs in another folder; list --all shows checkpoint ids', () => {

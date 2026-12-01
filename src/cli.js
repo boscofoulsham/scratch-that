@@ -15,8 +15,9 @@ Usage: npx agent-ctrlz <command> [options]
                       install agent hooks (default: agents found in your home dir)
   list [--all] [--limit N]
                       turns, newest first: when, files changed, the prompt
-  undo [n]            restore the files to how they were before the last turn
-                      (or n turns back). Repeat to step further back.
+  undo [n]            restore the files to how they were before turn #n from
+                      \`list\` (default: one turn further back than now;
+                      repeat to keep stepping back)
   redo                reverse the last undo
   diff [n] [--stat]   what turn n changed (default 1 = last turn)
   restore <id>        restore any checkpoint id from \`list --all\`
@@ -28,6 +29,8 @@ Usage: npx agent-ctrlz <command> [options]
 Options:
   -y, --yes           apply without asking (undo, redo, restore, prune)
   --dry-run           show what would change, change nothing
+  --force             let undo/redo/restore replace a folder that holds ignored
+                      files (they are saved in the safety checkpoint first)
   -C <dir>            run as if started in <dir>
   -h, --help          this help
   -v, --version       print the version
@@ -45,6 +48,7 @@ function parseArgs(argv) {
     };
     if (a === '-y' || a === '--yes') flags.yes = true;
     else if (a === '--dry-run') flags.dryRun = true;
+    else if (a === '--force') flags.force = true;
     else if (a === '--all') flags.all = true;
     else if (a === '--global') flags.global = true;
     else if (a === '--remove') flags.remove = true;
@@ -98,17 +102,17 @@ export async function main(argv) {
     return 0;
   }
   const cwd = path.resolve(flags.cwd || process.cwd());
-  const common = { cwd, yes: !!flags.yes, dryRun: !!flags.dryRun };
+  const common = { cwd, yes: !!flags.yes, dryRun: !!flags.dryRun, force: !!flags.force };
 
   try {
     switch (cmd) {
       case 'hook':
-        return runHookCli(rest[0] || 'claude');
+        return await runHookCli(rest[0] || 'claude');
       case 'list':
       case 'ls':
         return cmdList({ cwd, all: !!flags.all, limit: flags.limit || 20 });
       case 'undo':
-        return await cmdUndo({ ...common, n: rest[0] ? posInt(rest[0], 'undo <n>') : 1 });
+        return await cmdUndo({ ...common, n: rest[0] ? posInt(rest[0], 'undo <n>') : undefined });
       case 'redo':
         return await cmdRedo(common);
       case 'diff':

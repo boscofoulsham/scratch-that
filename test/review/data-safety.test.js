@@ -74,7 +74,8 @@ test('review: replacing a directory with a file must not wipe ignored files insi
   // User (or a build) drops an ignored file in the new folder.
   write(dir, 'data/run.log', 'precious ignored log\n');
   const r = await undo(dir);
-  assert.equal(r.code, 0);
+  // Builder change: refusing (exit 1, pointing at --force) is the agreed fix.
+  assert.ok(r.code === 0 || /--force/.test(r.output), r.output);
   // README: "Files ignored by .gitignore are not touched." The undo should
   // refuse or skip, not silently delete data/run.log.
   const survived = readMaybe(dir, 'data/run.log');

@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { gitInherit } from './git.js';
 import {
   openRepo,
+  snapshot,
   snapshotTree,
   listCheckpoints,
   createCheckpoint,
@@ -8,7 +11,7 @@ import {
   loadState,
   saveState,
 } from './repo.js';
-import { diffTrees, applyTree, actionable, skippedNested } from './restore.js';
+import { diffTrees, applyTree, actionable, plan, treeDirs } from './restore.js';
 import { buildTurns, turnsBackOf } from './turns.js';
 import { out, err, c, ago, oneLine, table, describeChanges, confirm } from './ui.js';
 
@@ -112,23 +115,89 @@ export function cmdDiff({ cwd, n = 1, stat = false }) {
 
 // ---------------------------------------------------------------- shared apply
 
-async function applyPlan(ctx, plan) {
-  const { repo, currentTree, state } = ctx;
-  const { targetTree, title, yes, dryRun, saveKind, saveMeta, mutateState, doneMessage } = plan;
-  const changes = diffTrees(repo, currentTree, targetTree);
-  const todo = actionable(changes);
+const LOCK_STALE_MS = 10 * 60 * 1000;
+
+/** One undo/redo/restore at a time per work tree. */
+function acquireLock(repo) {
+  fs.mkdirSync(repo.stateDir, { recursive: true });
+  const file = path.join(repo.stateDir, 'apply.lock');
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
+      return () => fs.rmSync(file, { force: true });
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let age = 0;
+      try {
+        age = Date.now() - fs.statSync(file).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age < LOCK_STALE_MS) {
+        throw new Error(`another agent-ctrlz undo/redo/restore is running in this work tree (${file}).`);
+      }
+      fs.rmSync(file, { force: true }); // stale
+    }
+  }
+  throw new Error('could not take the agent-ctrlz lock');
+}
+
+/** Plan from the current files, saving ignored files the plan would touch. */
+function makePlan(repo, targetTree, force) {
+  let forcePaths = [];
+  let snap = snapshot(repo);
+  let p = plan(repo, snap.tree, targetTree, { force });
+  for (let i = 0; i < 3 && p.forcePaths.some((f) => !forcePaths.includes(f)); i++) {
+    forcePaths = [...new Set([...forcePaths, ...p.forcePaths])];
+    snap = snapshot(repo, { forcePaths });
+    p = plan(repo, snap.tree, targetTree, { force });
+  }
+  return { snap, forcePaths, ...p };
+}
+
+const samePlan = (a, b) =>
+  JSON.stringify(a.changes.map((x) => [x.status, x.path]).sort()) ===
+  JSON.stringify(b.changes.map((x) => [x.status, x.path]).sort());
+
+async function applyPlan(ctx, opts) {
+  const { repo } = ctx;
+  const { target, title, yes, dryRun, force, saveKind, saveMeta, mutateState, doneMessage, flagged = new Set() } = opts;
+  const targetTree = target.tree;
+
+  const pl = makePlan(repo, targetTree, force);
+  const todo = pl.changes.filter((ch) => !(ch.status === 'D' && pl.keep.has(ch.path)));
   out(c.bold(title));
+  if (pl.blocked.length) {
+    err(c.red('\nRefusing: this would destroy files that are not saved anywhere.'));
+    for (const b of pl.blocked) err(`  ${b.path} ${b.reason}`);
+    if (pl.blocked.every((b) => b.forceable)) {
+      err('\nRe-run with --force to save those files in the safety checkpoint and replace them anyway.');
+    } else {
+      err('\nMove that folder out of the way yourself, then run this again.');
+    }
+    out('Nothing changed.');
+    return 1;
+  }
   if (!todo.length) {
     out('Nothing to change: the working tree already matches that state.');
     return 0;
   }
   out(`\n${todo.length} file${todo.length === 1 ? '' : 's'} will change:`);
-  for (const line of describeChanges(todo)) out(line);
-  const nested = skippedNested(changes);
-  if (nested.length) {
-    out(c.yellow(`\nSkipping ${nested.length} nested git repo(s): ${nested.map((x) => x.path).join(', ')}`));
+  const lines = describeChanges(todo);
+  todo.forEach((ch, i) => {
+    out(flagged.has(ch.path) ? `${lines[i]}  ${c.yellow('(changed after the last agent turn)')}` : lines[i]);
+  });
+  const flaggedHere = todo.filter((ch) => flagged.has(ch.path));
+  if (flaggedHere.length) {
+    out(c.yellow(`\n${flaggedHere.length} of these changed after the agent's last turn (your own edits?). They are saved first, so redo brings them back, but only together with the agent's changes.`));
   }
-  out(c.dim('Files ignored by .gitignore are not touched.'));
+  if (pl.keep.size) {
+    out(c.dim(`Leaving ${pl.keep.size} file(s) alone that the target state ignored (e.g. ${[...pl.keep][0]}).`));
+  }
+  if (pl.nested.length) {
+    out(c.yellow(`Skipping ${pl.nested.length} nested git repo(s): ${pl.nested.map((x) => x.path).join(', ')}`));
+  }
+  out(c.dim('Files ignored by .gitignore that are in no checkpoint are not touched.'));
 
   if (dryRun) {
     out('\nDry run: nothing changed.');
@@ -146,49 +215,91 @@ async function applyPlan(ctx, plan) {
     }
   }
 
-  // Save the current state first, so this operation can itself be reverted.
-  const saved = createCheckpoint(repo, { kind: saveKind, ...saveMeta }, currentTree);
-  mutateState(state, saved);
-  state.lastApplied = { tree: targetTree, time: new Date().toISOString() };
-  saveState(repo, state);
+  const release = acquireLock(repo);
+  try {
+    // Re-check after the prompt: anything written while it was open must be
+    // in the safety checkpoint, and the plan must still be the one shown.
+    const snap = snapshot(repo, { forcePaths: pl.forcePaths });
+    const now = plan(repo, snap.tree, targetTree, { force });
+    if (now.blocked.length || !samePlan(now, pl) || snap.tree !== pl.snap.tree) {
+      err(c.yellow('\nFiles changed while waiting, so the plan above is out of date. Nothing changed; run the command again.'));
+      return 1;
+    }
 
-  applyTree(repo, currentTree, targetTree, changes);
+    // Save the current state first, so this operation can itself be reverted.
+    const saved = createCheckpoint(repo, { kind: saveKind, ...saveMeta }, snap);
+    const state = loadState(repo);
+    mutateState(state, saved);
+    state.lastApplied = { tree: targetTree, time: new Date().toISOString() };
+    saveState(repo, state);
 
-  const after = snapshotTree(repo);
-  if (after !== targetTree) {
-    const left = actionable(diffTrees(repo, after, targetTree));
+    const keepDirs = new Set([...(target.emptyDirs || []), ...treeDirs(repo, targetTree)]);
+    try {
+      applyTree(repo, snap.tree, targetTree, { changes: now.changes, keep: now.keep, keepDirs });
+    } catch (e) {
+      err(c.red(`\nStopped part way: ${e.message}`));
+      err(`Your files from before were saved as a checkpoint (id ${saved.seq}). Run \`npx agent-ctrlz redo\` (or \`npx agent-ctrlz restore ${saved.seq}\`) to put them back.`);
+      throw e;
+    }
+
+    const after = snapshot(repo);
+    const left = actionable(diffTrees(repo, after.tree, targetTree)).filter(
+      (ch) => !(ch.status === 'D' && now.keep.has(ch.path)),
+    );
     if (left.length) {
       err(c.yellow(`\nWarning: ${left.length} path(s) could not be restored exactly:`));
       for (const line of describeChanges(left)) err(line);
     }
+    out(`\nYour previous files were saved as a checkpoint (id ${saved.seq}); \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+    if (doneMessage) out(doneMessage);
+    return 0;
+  } finally {
+    release();
   }
-  if (doneMessage) out(`\n${doneMessage}`);
-  return 0;
+}
+
+function checkpointBySeq(ctx, seq) {
+  return ctx.checkpoints.find((x) => x.seq === seq) || null;
 }
 
 // ---------------------------------------------------------------- undo
 
-export async function cmdUndo({ cwd, n = 1, yes = false, dryRun = false }) {
+/**
+ * `undo` with no number steps back one turn from where you are (repeat to go
+ * further). `undo N` goes to the state before turn #N as numbered by `list`.
+ */
+export async function cmdUndo({ cwd, n, yes = false, dryRun = false, force = false }) {
   const ctx = load(cwd);
   const { turns, state, currentTree } = ctx;
   if (!turns.length) {
     err(NO_TURNS);
     return 1;
   }
-  // Repeated undos walk further back, like an editor.
   const pos = currentPosition(state, currentTree);
-  const base = pos && pos.targetSeq != null ? turnsBackOf(turns, pos.targetSeq) : 0;
-  const k = base + n;
+  let k;
+  if (n == null) {
+    const base = pos && pos.targetSeq != null ? turnsBackOf(turns, pos.targetSeq) : 0;
+    k = base + 1;
+  } else {
+    k = n;
+  }
   const t = turns[k - 1];
   if (!t) {
-    err(`Can't go back ${k} turn(s): only ${turns.length} recorded.`);
+    err(`Can't go back to before turn #${k}: only ${turns.length} turn(s) recorded.`);
     return 1;
   }
+  // Paths changed since the newest turn ended were (probably) edited by you.
+  const newest = turns[0];
+  const flagged = new Set(
+    newest.end && !pos ? diffTrees(ctx.repo, newest.end.tree, currentTree).map((ch) => ch.path) : [],
+  );
   return applyPlan(ctx, {
-    targetTree: t.start.tree,
+    target: t.start,
     title: `Undo to the state before ${describeTurn(t)}`,
     yes,
     dryRun,
+    force,
+    flagged,
     saveKind: 'undo',
     saveMeta: { note: `before undo to turn start ${t.start.seq}`, agent: 'agent-ctrlz' },
     mutateState(s, saved) {
@@ -206,7 +317,7 @@ export async function cmdUndo({ cwd, n = 1, yes = false, dryRun = false }) {
 
 // ---------------------------------------------------------------- redo
 
-export async function cmdRedo({ cwd, yes = false, dryRun = false }) {
+export async function cmdRedo({ cwd, yes = false, dryRun = false, force = false }) {
   const ctx = load(cwd);
   const { state, currentTree } = ctx;
   const top = state.stack[state.stack.length - 1];
@@ -214,15 +325,16 @@ export async function cmdRedo({ cwd, yes = false, dryRun = false }) {
     err('Nothing to redo.');
     return 1;
   }
-  const moved = top.targetTree !== currentTree;
-  if (moved) {
+  if (top.targetTree !== currentTree) {
     out(c.yellow('Files changed since the undo. They are saved as a checkpoint before redo runs.'));
   }
+  const target = checkpointBySeq(ctx, top.savedSeq) || { tree: top.savedTree };
   return applyPlan(ctx, {
-    targetTree: top.savedTree,
+    target,
     title: 'Redo: put back the state from before the last undo',
     yes,
     dryRun,
+    force,
     saveKind: 'redo',
     saveMeta: { note: `before redo of checkpoint ${top.savedSeq}`, agent: 'agent-ctrlz' },
     mutateState(s) {
@@ -234,19 +346,20 @@ export async function cmdRedo({ cwd, yes = false, dryRun = false }) {
 
 // ---------------------------------------------------------------- restore
 
-export async function cmdRestore({ cwd, id, yes = false, dryRun = false }) {
+export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force = false }) {
   const ctx = load(cwd);
-  const cp = ctx.checkpoints.find((x) => x.seq === id);
+  const cp = checkpointBySeq(ctx, id);
   if (!cp) {
     err(`No checkpoint with id ${id}. See \`npx agent-ctrlz list --all\`.`);
     return 1;
   }
   const pos = currentPosition(ctx.state, ctx.currentTree);
   return applyPlan(ctx, {
-    targetTree: cp.tree,
+    target: cp,
     title: `Restore checkpoint ${cp.seq} (${cp.kind}, ${ago(cp.time)})`,
     yes,
     dryRun,
+    force,
     saveKind: 'restore',
     saveMeta: { note: `before restore of checkpoint ${cp.seq}`, agent: 'agent-ctrlz' },
     mutateState(s, saved) {
