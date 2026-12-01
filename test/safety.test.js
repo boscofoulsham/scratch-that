@@ -249,3 +249,18 @@ test('git errors other than "not a repo" (dubious ownership) are shown, not hidd
   assert.match(r.stderr, /dubious ownership/);
   assert.doesNotMatch(r.stderr, /not inside a git repository/);
 });
+
+test('a file put back while .gitignore hides it is still tracked by later checkpoints', T, async () => {
+  const dir = makeRepo();
+  turn(dir, 'add win', () => write(dir, 'win.txt', 'x\r\ny\r\n'));
+  turn(dir, 'ignore txt', () => write(dir, '.gitignore', '*.txt\n'));
+  await quiet(() => cmdUndo({ cwd: dir, n: 2, yes: true }));
+  assert.equal(exists(dir, 'win.txt'), false);
+  const r = await quiet(() => cmdRedo({ cwd: dir, yes: true }));
+  assert.doesNotMatch(r.output, /could not be restored/);
+  assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(Buffer.from('x\r\ny\r\n')));
+  // The agent now breaks the (ignored) file; undo must still bring it back.
+  turn(dir, 'break win', () => write(dir, 'win.txt', 'broken\n'));
+  await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(Buffer.from('x\r\ny\r\n')));
+});

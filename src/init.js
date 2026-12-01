@@ -203,7 +203,14 @@ export function installHooks({ cwd, agents, global = false, remove = false, dryR
         backup = path.join(dir, `${name}.agent-ctrlz-backup-${stamp()}`);
         fs.writeFileSync(backup, before);
       }
-      if (emptied) fs.rmSync(t.file, { force: true });
+      if (emptied) {
+        fs.rmSync(t.file, { force: true });
+        try {
+          fs.rmdirSync(path.dirname(t.file)); // only if now empty
+        } catch {
+          /* not empty */
+        }
+      }
       else fs.writeFileSync(t.file, text);
       // Claude Code's settings.local.json is meant to stay out of git.
       if (repo && agent === 'claude' && !remove) excluded = ensureExcluded(repo, '.claude/settings.local.json');

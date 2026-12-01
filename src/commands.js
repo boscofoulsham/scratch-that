@@ -242,7 +242,10 @@ async function applyPlan(ctx, opts) {
       throw e;
     }
 
-    const after = snapshot(repo);
+    // Force the written paths into agent-ctrlz's index: a file put back while
+    // a .gitignore rule hides it must still be in the next snapshots.
+    const written = now.changes.filter((ch) => ch.status !== 'D').map((ch) => ch.path);
+    const after = snapshot(repo, { forcePaths: written });
     const left = actionable(diffTrees(repo, after.tree, targetTree)).filter(
       (ch) => !(ch.status === 'D' && now.keep.has(ch.path)),
     );
