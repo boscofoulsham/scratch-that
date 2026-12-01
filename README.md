@@ -1,0 +1,109 @@
+# agent-ctrlz
+
+Saves your working tree before every coding-agent turn, so `npx agent-ctrlz undo` puts the files back the way they were.
+
+Coding agents edit lots of files per turn, and when a turn goes wrong there often isn't a clean way back. Codex users are asking for `/undo` to come back ([openai/codex#9203](https://github.com/openai/codex/issues/9203)) and for a rewind that also reverts code edits ([openai/codex#11626](https://github.com/openai/codex/issues/11626)). Claude Code has `/rewind`, but it misses files changed through Bash ([anthropics/claude-code#87575](https://github.com/anthropics/claude-code/issues/87575)). agent-ctrlz snapshots the whole working tree, whatever the agent used to edit it, and works with Claude Code, Codex CLI and Gemini CLI. For any other agent, `watch` mode needs no hooks.
+
+<!-- demo.gif: record with vhs demo.tape -->
+
+```text
+$ npx agent-ctrlz list
+#  when    agent   files changed                  prompt
+1  0s ago  claude  3 (README.md, src/api.js, +1)  "tidy up the api module and update the README"
+2  2s ago  claude  2 (src/api.js, src/retry.js)   "add retries to fetchUser"
+
+npx agent-ctrlz undo [n] | diff <n> | redo
+
+$ npx agent-ctrlz diff 1 --stat
+turn #1 (0s ago, claude): "tidy up the api module and update the README"
+ README.md                | 2 ++
+ src/{api.js => users.js} | 0
+ 2 files changed, 2 insertions(+)
+
+$ npx agent-ctrlz undo --yes
+Undo to the state before turn #1 (0s ago, claude): "tidy up the api module and update the README"
+
+3 files will change:
+  restore  README.md
+  create   src/api.js
+  delete   src/users.js
+Files ignored by .gitignore are not touched.
+
+Done. npx agent-ctrlz redo puts it back.
+```
+
+## Quickstart
+
+In any git repo (it doesn't need any commits):
+
+```sh
+npx agent-ctrlz init     # adds hooks for the agents it finds in your home dir
+```
+
+Use your agent as normal. Then:
+
+```sh
+npx agent-ctrlz list     # turns, newest first: when, files changed, the prompt
+npx agent-ctrlz undo     # put the files back to before the last turn
+npx agent-ctrlz undo 3   # or before the turn 3 back
+npx agent-ctrlz redo     # changed your mind
+npx agent-ctrlz diff 2   # what turn 2 changed
+```
+
+No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It saves a checkpoint whenever files start changing.
+
+## Commands
+
+| command | what it does |
+| --- | --- |
+| `init [--agent claude,codex,gemini\|all] [--global] [--remove] [--dry-run]` | Installs (or removes) the hooks. By default it sets up each agent whose config folder (`~/.claude`, `~/.codex`, `~/.gemini`) exists, for this repo only. `--global` installs for all your repos. Settings files are backed up first. |
+| `list [--all] [--limit N]` | Turns, newest first. `--all` shows every checkpoint with its id. |
+| `undo [n]` | Restores the files to how they were before turn `n` (default 1). Shows what will change and asks first. Running it again steps further back. |
+| `redo` | Reverses the last undo. |
+| `diff [n] [--stat]` | The patch for turn `n`. |
+| `restore <id>` | Restores any checkpoint from `list --all`. |
+| `prune [--keep N]` | Deletes checkpoints older than the newest `N` turns (default 50). |
+| `watch [--interval ms] [--quiet ms]` | Hook-free mode: one turn per burst of file changes. |
+
+`undo`, `redo`, `restore` and `prune` ask before changing anything. `--yes` skips the question and `--dry-run` only shows the plan. With no terminal attached and no `--yes`, they print the plan and change nothing.
+
+## How it works
+
+- **Snapshots** are made with a private temporary index (`GIT_INDEX_FILE`), `git add --all` and `git write-tree`, then stored as a parentless commit under `refs/agent-ctrlz/<worktree>/<n>`. Your branch, `HEAD`, index and staged changes are never touched. Untracked files are included and `.gitignore` is respected. The prompt, agent and time go in the commit message.
+- **Hooks**: each turn gets a checkpoint when the prompt is submitted and another when the agent stops.
+
+  | agent | file written by `init` | events |
+  | --- | --- | --- |
+  | Claude Code | `.claude/settings.local.json` (or `~/.claude/settings.json` with `--global`) | `UserPromptSubmit`, `Stop` |
+  | Codex CLI | `.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) | `UserPromptSubmit`, `Stop` |
+  | Gemini CLI | `.gemini/settings.json` (or `~/.gemini/settings.json`) | `BeforeAgent`, `AfterAgent` |
+
+  The hook reads the JSON event on stdin and always exits 0. It prints nothing (or `{}` for Gemini CLI, which wants JSON), so nothing gets added to the model's context. Measured on Linux, one hook run took about 0.1 s in a small repo and 0.3 s in a 20,000-file repo.
+- **Undo** compares the current tree with the target tree and only writes the files that differ. It uses `git checkout-index` from another temporary index, so file modes and symlinks come back too. It deletes files the agent created and removes any directories left empty. Before changing anything it checkpoints the current state, which is what makes `redo` possible.
+- **Not a git repo?** agent-ctrlz refuses and tells you to run `git init`. There's no hidden shadow repo, because without a `.gitignore` you'd end up snapshotting `node_modules` and build output.
+
+Docs the hook formats were checked against (December 2026): [Claude Code hooks](https://code.claude.com/docs/en/hooks), [Codex hooks](https://developers.openai.com/codex/hooks), [Gemini CLI hooks](https://geminicli.com/docs/hooks/).
+
+## Limits
+
+- **Only files, not git history or chat.** If the agent commits, switches branch or stages files, undo doesn't reverse that. It only restores working-tree files. It doesn't rewind the conversation either.
+- **Ignored files are invisible.** If an agent edits or deletes a `.gitignore`d file (`.env`, say), undo can't bring it back. Ignored files the agent creates are left in place.
+- **Nested git repos and submodules are skipped.**
+- **One timeline per work tree.** If two agents work in the same folder, undoing to before one agent's turn also undoes whatever the other one did after it. Linked `git worktree`s each get their own timeline.
+- **Disk use.** Every changed file is stored as a git object, large untracked files included. `prune` deletes old checkpoints, and git reclaims the space at its next `gc` (by default it keeps unreachable objects for 2 weeks).
+- **Visible in `git log --all`.** Tools that show every ref (`git log --all`, `gitk --all`, some GUIs) will show the `refs/agent-ctrlz/*` commits. To remove everything: `npx agent-ctrlz init --remove`, then `git for-each-ref --format='delete %(refname)' refs/agent-ctrlz | git update-ref --stdin`.
+- **Tested against the documented hook formats, not live agents.** The tests run the installed hook command through a shell with stdin payloads shaped like the docs show. I haven't run them inside real Claude Code, Codex or Gemini CLI sessions.
+- **Codex runs new hooks only after you trust them:** open `/hooks` in Codex and approve them. Gemini CLI also warns before running new project hooks.
+- **Not wired up yet:** opencode (its current plugin API, `Plugin.define` and `ctx.session.hook("prompt")`, doesn't document the prompt event's fields) and Cursor. Use `watch` for these for now.
+- **`watch` polls** (every 1 s by default). Edits that land inside one quiet window (2 s) count as one turn. Don't run `watch` and hooks together, or every turn gets recorded twice.
+- **`npx` startup cost.** If `init` runs from the npx cache, the hook command is `npx -y agent-ctrlz@<version> ...`, which adds npx's startup time to every prompt. Run `npm i -g agent-ctrlz` and then `agent-ctrlz init`, and the hook points straight at the installed file instead.
+- Tested on Linux and macOS. Not tested on Windows.
+
+## Related
+
+- Claude Code's built-in [checkpointing and `/rewind`](https://code.claude.com/docs/en/checkpointing) also rewinds the conversation. Its docs say it doesn't track files that only Bash commands changed, and it usually doesn't restore subagent edits.
+- [mohshomis/ckpt](https://github.com/mohshomis/ckpt): git-backed checkpoints for AI coding sessions, with branching.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
