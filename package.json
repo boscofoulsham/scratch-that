@@ -1,0 +1,44 @@
+{
+  "name": "agent-ctrlz",
+  "version": "0.1.0",
+  "description": "Automatic checkpoints of your working tree on every coding-agent turn, and a one-command undo.",
+  "type": "module",
+  "bin": {
+    "agent-ctrlz": "bin/agent-ctrlz.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boscofoulsham/agent-ctrlz.git"
+  },
+  "homepage": "https://github.com/boscofoulsham/agent-ctrlz#readme",
+  "bugs": {
+    "url": "https://github.com/boscofoulsham/agent-ctrlz/issues"
+  },
+  "keywords": [
+    "undo",
+    "checkpoint",
+    "rewind",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "coding-agent",
+    "ai-agent",
+    "hooks",
+    "git",
+    "snapshot"
+  ],
+  "author": "Bosco Foulsham",
+  "license": "MIT"
+}
