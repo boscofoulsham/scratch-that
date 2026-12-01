@@ -78,20 +78,68 @@ export function logError(repo, e) {
   }
 }
 
-/** CLI entry: read stdin JSON, checkpoint, never fail the agent. */
-export function runHookCli(agent) {
-  let payload = {};
+/**
+ * Read all of stdin. Agents hand hooks a pipe that may be non-blocking and
+ * may not have the payload in it yet, so a synchronous read can fail with
+ * EAGAIN. Read asynchronously to EOF instead, with a generous timeout.
+ */
+export function readStdin(timeoutMs = Number(process.env.AGENT_CTRLZ_STDIN_TIMEOUT_MS) || 10000) {
+  if (process.stdin.isTTY) return Promise.resolve('');
+  return new Promise((resolve) => {
+    const chunks = [];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    process.stdin.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
+  });
+}
+
+/**
+ * CLI entry: read the hook JSON from stdin and checkpoint.
+ * Exit codes: 0 when the checkpoint was written or there was nothing to do
+ * (unknown event, not a git repo, unreadable payload); 1 with a one-line
+ * stderr message when a checkpoint should have been written but failed, so
+ * the agent shows a (non-blocking) hook error. Never 2, which would block.
+ */
+export async function runHookCli(agent) {
+  let payload = null;
+  const raw = await readStdin();
   try {
-    const raw = process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8');
     payload = raw.trim() ? JSON.parse(raw) : {};
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
   } catch (e) {
-    process.stderr.write(`agent-ctrlz: could not read hook payload: ${e.message}\n`);
+    payload = {};
+    process.stderr.write(`agent-ctrlz: could not read hook payload: ${oneLineMsg(e)}\n`);
+    logUnreadable(raw, e);
   }
+  let code = 0;
   try {
     handleHook(agent, payload);
   } catch (e) {
-    process.stderr.write(`agent-ctrlz: checkpoint failed: ${e.message}\n`);
+    process.stderr.write(`agent-ctrlz: checkpoint failed: ${oneLineMsg(e)}\n`);
+    code = 1;
   }
   process.stdout.write(hookStdout(agent));
-  return 0;
+  return code;
+}
+
+function oneLineMsg(e) {
+  return String((e && e.message) || e).split('\n')[0].slice(0, 300);
+}
+
+function logUnreadable(raw, e) {
+  try {
+    const repo = findRepo(process.cwd());
+    if (repo) logError(repo, `unreadable hook payload (${raw.length} bytes): ${e.message}`);
+  } catch {
+    /* ignore */
+  }
 }
