@@ -24,7 +24,7 @@ function runHookCommand(command, payload, cwd, extraEnv = {}) {
 const payload = (name, cwd, prompt = '') =>
   fixture(name, { __CWD__: JSON.stringify(cwd).slice(1, -1), __PROMPT__: JSON.stringify(prompt).slice(1, -1) });
 
-test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo via CLI', () => {
+test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo via CLI', { timeout: 60000 }, () => {
   const home = tmpDir('agent-ctrlz-home-');
   const env = { HOME: home, USERPROFILE: home };
   const dir = makeRepo();
@@ -100,7 +100,7 @@ test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo v
   assert.deepEqual(userGitState(dir), gitBefore);
 });
 
-test('e2e: Codex and Gemini hook commands', () => {
+test('e2e: Codex and Gemini hook commands', { timeout: 60000 }, () => {
   const home = tmpDir('agent-ctrlz-home-');
   const env = { HOME: home, USERPROFILE: home };
   const dir = makeRepo();

@@ -17,7 +17,7 @@ async function waitFor(pred, ms = 5000) {
   throw new Error('timed out');
 }
 
-test('watch records one turn per burst and ignores its own undo', async () => {
+test('watch records one turn per burst and ignores its own undo', { timeout: 30000 }, async () => {
   const dir = makeRepo();
   const repo = openRepo(dir);
   const ctl = new AbortController();

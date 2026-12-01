@@ -1,0 +1,211 @@
+// Tests for the data-safety fixes made after the independent review.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { makeRepo, write, read, exists, g, tmpDir, cli, ROOT } from './helpers.js';
+import { openRepo, listCheckpoints } from '../src/repo.js';
+import { handleHook } from '../src/hook.js';
+import { cmdUndo, cmdRedo } from '../src/commands.js';
+import { installHooks, shQuote } from '../src/init.js';
+
+const T = { timeout: 60000 };
+
+const quiet = async (fn) => {
+  const o = process.stdout.write;
+  const e = process.stderr.write;
+  const buf = [];
+  process.stdout.write = (s) => (buf.push(String(s)), true);
+  process.stderr.write = (s) => (buf.push(String(s)), true);
+  try {
+    return { code: await fn(), output: buf.join('') };
+  } finally {
+    process.stdout.write = o;
+    process.stderr.write = e;
+  }
+};
+
+let id = 0;
+function turn(dir, prompt, edits) {
+  const base = { session_id: 's', prompt_id: `q${++id}`, cwd: dir };
+  handleHook('claude', { ...base, hook_event_name: 'UserPromptSubmit', prompt });
+  edits();
+  handleHook('claude', { ...base, hook_event_name: 'Stop' });
+}
+
+function inSomeCheckpoint(dir, rel, content) {
+  return listCheckpoints(openRepo(dir)).some((cp) => {
+    const r = spawnSync('git', ['cat-file', '-p', `${cp.tree}:${rel}`], { cwd: dir, encoding: 'utf8' });
+    return r.status === 0 && r.stdout === content;
+  });
+}
+
+test('dir -> file over ignored files: refused by default, saved then replaced with --force, redo brings it back', T, async () => {
+  const dir = makeRepo();
+  write(dir, 'data', 'plain file\n');
+  turn(dir, 'make data a folder', () => {
+    fs.rmSync(path.join(dir, 'data'));
+    write(dir, 'data/rows.csv', 'a,b\n');
+  });
+  write(dir, 'data/run.log', 'ignored log\n');
+
+  const refused = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.equal(refused.code, 1);
+  assert.match(refused.output, /Refusing/);
+  assert.match(refused.output, /--force/);
+  assert.equal(read(dir, 'data/run.log'), 'ignored log\n');
+
+  const forced = await quiet(() => cmdUndo({ cwd: dir, yes: true, force: true }));
+  assert.equal(forced.code, 0, forced.output);
+  assert.equal(read(dir, 'data'), 'plain file\n');
+  assert.ok(inSomeCheckpoint(dir, 'data/run.log', 'ignored log\n'), 'ignored file was not saved before removal');
+
+  const back = await quiet(() => cmdRedo({ cwd: dir, yes: true }));
+  assert.equal(back.code, 0, back.output);
+  assert.equal(read(dir, 'data/run.log'), 'ignored log\n');
+  assert.equal(read(dir, 'data/rows.csv'), 'a,b\n');
+});
+
+test('a folder holding a nested repo is never replaced, even with --force', T, async () => {
+  const dir = makeRepo();
+  write(dir, 'vendor', 'placeholder\n');
+  turn(dir, 'nested', () => {
+    fs.rmSync(path.join(dir, 'vendor'));
+    fs.mkdirSync(path.join(dir, 'vendor/lib'), { recursive: true });
+    g(path.join(dir, 'vendor/lib'), 'init', '-q');
+    write(dir, 'vendor/lib/x.js', 'x\n');
+  });
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true, force: true }));
+  assert.equal(r.code, 1);
+  assert.match(r.output, /nested git repo/);
+  assert.ok(exists(dir, 'vendor/lib/.git'));
+  assert.equal(read(dir, 'vendor/lib/x.js'), 'x\n');
+});
+
+test('an ignored file where the target has a folder is saved before it is replaced', T, async () => {
+  const dir = makeRepo();
+  write(dir, 'logs/keep.txt', 'k\n');
+  turn(dir, 'drop logs dir', () => fs.rmSync(path.join(dir, 'logs'), { recursive: true }));
+  write(dir, 'logs', 'now an ignored file?\n');
+  write(dir, '.gitignore', 'node_modules/\n*.log\nlogs\n');
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.equal(r.code, 0, r.output);
+  assert.equal(read(dir, 'logs/keep.txt'), 'k\n');
+  assert.ok(inSomeCheckpoint(dir, 'logs', 'now an ignored file?\n'));
+});
+
+test('undo N means turn #N from list, even after a step-back undo', T, async () => {
+  const dir = makeRepo();
+  for (let i = 1; i <= 4; i++) turn(dir, `t${i}`, () => write(dir, 'n.txt', `${i}\n`));
+  await quiet(() => cmdUndo({ cwd: dir, yes: true })); // before turn #1 (t4)
+  assert.equal(read(dir, 'n.txt'), '3\n');
+  const r = await quiet(() => cmdUndo({ cwd: dir, n: 3, yes: true })); // before turn #3 (t2)
+  assert.match(r.output, /before turn #3 .*"t2"/);
+  assert.equal(read(dir, 'n.txt'), '1\n');
+  await quiet(() => cmdUndo({ cwd: dir, yes: true })); // one more step: before t1
+  assert.equal(exists(dir, 'n.txt'), false);
+});
+
+test('undo flags files changed after the last agent turn', T, async () => {
+  const dir = makeRepo();
+  turn(dir, 'agent', () => write(dir, 'agent.txt', 'a\n'));
+  write(dir, 'mine.txt', 'mine\n');
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true, dryRun: true }));
+  assert.match(r.output, /delete\s+mine\.txt\s+\(changed after the last agent turn\)/);
+  assert.doesNotMatch(r.output, /agent\.txt\s+\(changed after/);
+});
+
+test('a second undo/redo while one is running is refused', T, async () => {
+  const dir = makeRepo();
+  turn(dir, 'x', () => write(dir, 'x.txt', 'x\n'));
+  const repo = openRepo(dir);
+  fs.mkdirSync(repo.stateDir, { recursive: true });
+  fs.writeFileSync(path.join(repo.stateDir, 'apply.lock'), '12345');
+  await assert.rejects(() => quiet(() => cmdUndo({ cwd: dir, yes: true })), /another agent-ctrlz/);
+  assert.equal(read(dir, 'x.txt'), 'x\n');
+  fs.rmSync(path.join(repo.stateDir, 'apply.lock'));
+  assert.equal((await quiet(() => cmdUndo({ cwd: dir, yes: true }))).code, 0);
+});
+
+test('hook exits 1 with a short message (never 2) when the checkpoint fails', { ...T, skip: process.platform === 'win32' }, () => {
+  const dir = makeRepo();
+  const shim = tmpDir();
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(
+    path.join(shim, 'git'),
+    `#!/bin/sh\ncase "$*" in *write-tree*) echo "fatal: disk full" >&2; exit 128;; esac\nexec "${realGit}" "$@"\n`,
+  );
+  fs.chmodSync(path.join(shim, 'git'), 0o755);
+  const r = cli(['hook', 'claude'], {
+    cwd: dir,
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', prompt: 'p' }),
+    env: { PATH: `${shim}${path.delimiter}${process.env.PATH}` },
+  });
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /^agent-ctrlz: checkpoint failed: .*disk full/);
+  assert.equal(r.stderr.trim().split('\n').length, 1);
+});
+
+test('init: local settings kept out of git, backups inside .git, --remove deletes a file it emptied', T, () => {
+  const home = tmpDir();
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const dir = makeRepo();
+    const [a] = installHooks({ cwd: dir, agents: ['claude'], command: 'agent-ctrlz' });
+    assert.equal(a.excluded, true);
+    assert.match(read(dir, '.git/info/exclude'), /^\/\.claude\/settings\.local\.json$/m);
+    assert.equal(g(dir, 'status', '--porcelain', '--untracked-files=all').trim(), '');
+    const [b] = installHooks({ cwd: dir, agents: ['claude'], remove: true, command: 'agent-ctrlz' });
+    assert.equal(b.deletedFile, true);
+    assert.equal(exists(dir, '.claude/settings.local.json'), false);
+    assert.ok(b.backup.startsWith(path.join(dir, '.git', 'agent-ctrlz', 'backups')));
+    assert.ok(fs.existsSync(b.backup));
+  } finally {
+    process.env.HOME = saved;
+  }
+});
+
+test('init: hook command survives odd characters in the install path', { ...T, skip: process.platform === 'win32' }, () => {
+  for (const s of ["/tmp/it's here/$HOME/`x`/a b"]) {
+    const r = spawnSync('sh', ['-c', `printf %s ${shQuote(s)}`], { encoding: 'utf8' });
+    assert.equal(r.stdout, s);
+  }
+});
+
+test('init --dry-run says nothing about using the agent; missing agent folders are reported', T, () => {
+  const home = tmpDir();
+  const dir = makeRepo();
+  const r = cli(['init', '--dry-run'], { cwd: dir, env: { HOME: home, USERPROFILE: home } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /No ~\/\.claude, ~\/\.codex or ~\/\.gemini folder found/);
+  assert.match(r.stdout, /would add hooks/);
+  assert.doesNotMatch(r.stdout, /Now use your agent/);
+});
+
+test('the hook command written by init works when the package lives under a path with spaces and quotes', { ...T, skip: process.platform === 'win32' }, () => {
+  const odd = path.join(tmpDir(), "it's a $dir");
+  fs.mkdirSync(odd);
+  for (const d of ['bin', 'src']) fs.cpSync(path.join(ROOT, d), path.join(odd, d), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(odd, 'package.json'));
+  const home = tmpDir();
+  const dir = makeRepo();
+  const init = spawnSync(process.execPath, [path.join(odd, 'bin', 'agent-ctrlz.js'), 'init', '--agent', 'claude'], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home },
+  });
+  assert.equal(init.status, 0, init.stderr);
+  const settings = JSON.parse(read(dir, '.claude/settings.local.json'));
+  const cmd = settings.hooks.UserPromptSubmit[0].hooks[0].command;
+  const r = spawnSync(cmd, {
+    shell: true,
+    cwd: dir,
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', prompt: 'q' }),
+    encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, `${cmd}\n${r.stderr}`);
+  assert.equal(listCheckpoints(openRepo(dir)).length, 1);
+});

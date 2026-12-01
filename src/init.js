@@ -4,20 +4,29 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findRepo, NotARepoError } from './repo.js';
+import { gitRaw } from './git.js';
 import { AGENTS } from './hook.js';
 import { VERSION } from './version.js';
 
 const homeDir = () => process.env.HOME || process.env.USERPROFILE || os.homedir();
 const codexHome = () => process.env.CODEX_HOME || path.join(homeDir(), '.codex');
 
+/** Quote for a POSIX shell (agents run hook commands through one). */
+export function shQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
 /** The command agents should run. Prefers a stable local path over npx. */
 export function defaultRunner() {
   const script = fileURLToPath(new URL('../bin/agent-ctrlz.js', import.meta.url));
   // Running from the npx cache: that path can disappear, so pin the version.
   if (/[\\/]_npx[\\/]/.test(script)) return `npx -y agent-ctrlz@${VERSION}`;
-  const nodeOnPath = spawnSync('node', ['--version'], { encoding: 'utf8' }).status === 0;
-  const node = nodeOnPath ? 'node' : `"${process.execPath}"`;
-  return `${node} "${script}"`;
+  // Use `node` from PATH only if it is the same version running init now;
+  // otherwise pin this exact node binary.
+  const r = spawnSync('node', ['--version'], { encoding: 'utf8' });
+  const samePathNode = r.status === 0 && r.stdout.trim() === process.version;
+  const node = samePathNode ? 'node' : shQuote(process.execPath);
+  return `${node} ${shQuote(script)}`;
 }
 
 // Per-agent config targets. Formats checked against the docs on 2026-12-01:
@@ -72,12 +81,30 @@ export function targets({ top, global }) {
   };
 }
 
+/** Agents whose config folder exists. `defaulted` when none were found. */
 export function detectAgents() {
   const found = [];
   if (fs.existsSync(path.join(homeDir(), '.claude'))) found.push('claude');
   if (fs.existsSync(codexHome())) found.push('codex');
   if (fs.existsSync(path.join(homeDir(), '.gemini'))) found.push('gemini');
-  return found.length ? found : ['claude'];
+  return found.length ? { agents: found, defaulted: false } : { agents: ['claude'], defaulted: true };
+}
+
+/** Make sure `rel` (relative to the work tree) is git-ignored, via .git/info/exclude. */
+function ensureExcluded(repo, rel) {
+  const r = gitRaw(['check-ignore', '-q', '--no-index', '--', rel], { cwd: repo.top });
+  if (r.status === 0) return false; // already ignored
+  const file = path.join(repo.commonDir, 'info', 'exclude');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    /* new file */
+  }
+  const sep = text && !text.endsWith('\n') ? '\n' : '';
+  fs.appendFileSync(file, `${sep}# added by agent-ctrlz init (local agent settings)\n/${rel}\n`);
+  return true;
 }
 
 export function isOurHook(h) {
@@ -113,8 +140,9 @@ function stamp() {
  */
 export function installHooks({ cwd, agents, global = false, remove = false, dryRun = false, command }) {
   let top = null;
+  let repo = null;
   if (!global) {
-    const repo = findRepo(cwd);
+    repo = findRepo(cwd);
     if (!repo) {
       throw new NotARepoError(
         `${cwd} is not inside a git repository. Run \`git init\` first, or use --global to install for every repo.`,
@@ -163,13 +191,22 @@ export function installHooks({ cwd, agents, global = false, remove = false, dryR
       continue;
     }
     let backup = null;
+    let excluded = false;
+    const emptied = remove && Object.keys(next).length === 0;
     if (!dryRun) {
       fs.mkdirSync(path.dirname(t.file), { recursive: true });
       if (before !== null) {
-        backup = `${t.file}.agent-ctrlz-backup-${stamp()}`;
+        // Project backups go inside .git so they never show up as new files.
+        const dir = repo ? path.join(repo.stateDir, 'backups') : path.dirname(t.file);
+        fs.mkdirSync(dir, { recursive: true });
+        const name = repo ? path.relative(repo.top, t.file).split(path.sep).join('__') : path.basename(t.file);
+        backup = path.join(dir, `${name}.agent-ctrlz-backup-${stamp()}`);
         fs.writeFileSync(backup, before);
       }
-      fs.writeFileSync(t.file, text);
+      if (emptied) fs.rmSync(t.file, { force: true });
+      else fs.writeFileSync(t.file, text);
+      // Claude Code's settings.local.json is meant to stay out of git.
+      if (repo && agent === 'claude' && !remove) excluded = ensureExcluded(repo, '.claude/settings.local.json');
     }
     results.push({
       agent,
@@ -177,6 +214,8 @@ export function installHooks({ cwd, agents, global = false, remove = false, dryR
       file: t.file,
       status: remove ? 'removed' : 'installed',
       backup,
+      excluded,
+      deletedFile: emptied && !dryRun,
       note: remove ? undefined : t.note,
       command: cmd,
       dryRun,

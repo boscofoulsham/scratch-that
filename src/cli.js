@@ -147,7 +147,13 @@ export async function main(argv) {
 
 function runInit(cwd, flags) {
   let agents;
-  if (!flags.agent) agents = detectAgents();
+  if (!flags.agent) {
+    const found = detectAgents();
+    agents = found.agents;
+    if (found.defaulted) {
+      out(c.yellow('No ~/.claude, ~/.codex or ~/.gemini folder found, so setting up Claude Code. Use --agent to choose.'));
+    }
+  }
   else if (flags.agent === 'all') agents = [...AGENTS];
   else agents = flags.agent.split(',').map((s) => s.trim()).filter(Boolean);
   const results = installHooks({
@@ -174,10 +180,12 @@ function runInit(cwd, flags) {
     }[r.status];
     out(`${c.green('✓')} ${r.label}: ${verb} ${where}`);
     if (r.backup) out(c.dim(`  backup: ${r.backup}`));
+    if (r.deletedFile) out(c.dim('  the file was left empty, so it was deleted'));
+    if (r.excluded) out(c.dim('  added .claude/settings.local.json to .git/info/exclude so it stays out of commits'));
     if (r.status === 'installed' && r.command) out(c.dim(`  runs: ${r.command}`));
     if (r.note) out(c.yellow(`  ${r.note}`));
   }
-  if (!flags.remove && !failed) {
+  if (!flags.remove && !failed && !flags.dryRun) {
     out(`\nNow use your agent as usual. Each prompt saves a checkpoint first.`);
     out(`Then: ${c.cyan('npx agent-ctrlz list')}, ${c.cyan('npx agent-ctrlz undo')}`);
   }
