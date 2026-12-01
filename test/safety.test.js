@@ -239,3 +239,13 @@ test('files changed while the plan is on screen: nothing is applied and the user
   assert.equal(read(dir, 'late.txt'), 'written while the prompt was open\n');
   assert.equal(listCheckpoints(openRepo(dir)).filter((c) => c.kind === 'undo').length, 0);
 });
+
+test('git errors other than "not a repo" (dubious ownership) are shown, not hidden', { ...T, skip: process.getuid?.() !== 0 }, () => {
+  // Only root can hand a repo to another user to trigger git's ownership check.
+  const dir = makeRepo();
+  execFileSync('chown', ['-R', 'nobody', dir]);
+  const r = cli(['list'], { cwd: dir });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /dubious ownership/);
+  assert.doesNotMatch(r.stderr, /not inside a git repository/);
+});
