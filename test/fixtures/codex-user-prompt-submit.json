@@ -1,0 +1,10 @@
+{
+  "session_id": "019a3c2e-7f41-7d20-b6c4-1e9f0a2d3b45",
+  "transcript_path": "/home/user/.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-019a3c2e.jsonl",
+  "cwd": "__CWD__",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-5.5-codex",
+  "permission_mode": "default",
+  "turn_id": "turn-1",
+  "prompt": "__PROMPT__"
+}

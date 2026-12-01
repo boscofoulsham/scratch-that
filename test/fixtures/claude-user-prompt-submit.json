@@ -1,0 +1,9 @@
+{
+  "session_id": "9c1f2a7e-5b3d-4e8a-9f10-2c6d8e4b7a31",
+  "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-my-project/9c1f2a7e-5b3d-4e8a-9f10-2c6d8e4b7a31.jsonl",
+  "cwd": "__CWD__",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "__PROMPT__"
+}
