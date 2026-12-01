@@ -264,3 +264,25 @@ test('a file put back while .gitignore hides it is still tracked by later checkp
   await quiet(() => cmdUndo({ cwd: dir, yes: true }));
   assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(Buffer.from('x\r\ny\r\n')));
 });
+
+test('hook does not hang when the agent never closes stdin', { ...T, skip: process.platform === 'win32' }, async () => {
+  const dir = makeRepo();
+  const { spawn } = await import('node:child_process');
+  const started = Date.now();
+  const code = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'hook', 'claude'], {
+      cwd: dir,
+      env: { ...process.env, AGENT_CTRLZ_STDIN_TIMEOUT_MS: '500' },
+    });
+    p.stdin.write(JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', prompt: 'open pipe' }));
+    // never call p.stdin.end()
+    const kill = setTimeout(() => p.kill(), 20000);
+    p.on('close', (c) => {
+      clearTimeout(kill);
+      resolve(c);
+    });
+  });
+  assert.equal(code, 0);
+  assert.ok(Date.now() - started < 15000, 'hook hung waiting for stdin');
+  assert.equal(listCheckpoints(openRepo(dir)).length, 1);
+});

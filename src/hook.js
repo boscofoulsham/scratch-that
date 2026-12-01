@@ -92,7 +92,7 @@ export function readStdin(timeoutMs = Number(process.env.AGENT_CTRLZ_STDIN_TIMEO
       if (done) return;
       done = true;
       clearTimeout(timer);
-      process.stdin.pause();
+      process.stdin.destroy();
       resolve(Buffer.concat(chunks).toString('utf8'));
     };
     const timer = setTimeout(finish, timeoutMs);
