@@ -31,13 +31,15 @@ export function findRepo(dir) {
   // or with another worktree whose name differs only by punctuation. The
   // worktree id (the folder name under .git/worktrees) survives `git worktree move`.
   const isLinked = path.resolve(gitDir) !== path.resolve(commonDir);
+  const stateDir = path.join(gitDir, 'agent-ctrlz');
   let key = 'main';
   if (isLinked) {
+    // The worktree id is reused if a worktree is removed and re-added under
+    // the same name, so add a random id kept in the worktree's own git dir
+    // (deleted with the worktree, kept by `git worktree move`).
     const id = path.basename(gitDir);
-    const hash = crypto.createHash('sha1').update(id).digest('hex').slice(0, 10);
-    key = `wt-${sanitize(id)}-${hash}`;
+    key = `wt-${sanitize(id)}-${worktreeInstanceId(stateDir)}`;
   }
-  const stateDir = path.join(gitDir, 'agent-ctrlz');
   return {
     top,
     gitDir,
@@ -60,6 +62,52 @@ export function openRepo(dir) {
     );
   }
   return repo;
+}
+
+function worktreeInstanceId(stateDir) {
+  const file = path.join(stateDir, 'worktree-id');
+  try {
+    const id = fs.readFileSync(file, 'utf8').trim();
+    if (/^[0-9a-f]{12}$/.test(id)) return id;
+  } catch {
+    /* not created yet */
+  }
+  fs.mkdirSync(stateDir, { recursive: true });
+  try {
+    fs.writeFileSync(file, `${crypto.randomBytes(6).toString('hex')}\n`, { flag: 'wx' });
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e; // another process made it first
+  }
+  return fs.readFileSync(file, 'utf8').trim();
+}
+
+/** Remove temp index files left by killed runs (dead pid, or over an hour old). */
+function sweepTemp(repo) {
+  let names = [];
+  try {
+    names = fs.readdirSync(repo.stateDir);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const m = /^(?:index|restore)\.(\d+)\.[0-9a-f]+(?:\.lock)?$/.exec(n);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === process.pid) continue;
+    let dead = false;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      dead = e.code === 'ESRCH';
+    }
+    let old = false;
+    try {
+      old = Date.now() - fs.statSync(path.join(repo.stateDir, n)).mtimeMs > 3600 * 1000;
+    } catch {
+      continue;
+    }
+    if (dead || old) fs.rmSync(path.join(repo.stateDir, n), { force: true });
+  }
 }
 
 function sanitize(s) {
@@ -91,6 +139,8 @@ const SKIP_PATTERNS = [
   /error: unable to index file '?(.+?)'?$/m,
   /error: read error while indexing (.+?):/,
   /warning: could not open directory '(.+?)\/?': Permission denied/,
+  /fatal: pathspec '(.+?)' is beyond a symbolic link/,
+  /fatal: Pathspec '(.+?)' is in submodule '.+?'/,
 ];
 
 function lsFiles(cwd, env) {
@@ -123,6 +173,7 @@ function isFileOrLink(abs) {
  * stored raw (see RAW_CONFIG).
  */
 export function snapshot(repo, { forcePaths = [] } = {}) {
+  sweepTemp(repo);
   const tmp = tmpIndexPath(repo);
   const env = { GIT_INDEX_FILE: tmp, ...RAW_ENV };
   const run = (args, opts = {}) => gitRaw([...RAW_CONFIG, ...args], { cwd: repo.top, env, ...opts });
