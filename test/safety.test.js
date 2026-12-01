@@ -121,7 +121,8 @@ test('a second undo/redo while one is running is refused', T, async () => {
   turn(dir, 'x', () => write(dir, 'x.txt', 'x\n'));
   const repo = openRepo(dir);
   fs.mkdirSync(repo.stateDir, { recursive: true });
-  fs.writeFileSync(path.join(repo.stateDir, 'apply.lock'), '12345');
+  // A live holder (this very process) blocks; see the next test for a dead one.
+  fs.writeFileSync(path.join(repo.stateDir, 'apply.lock'), JSON.stringify({ pid: process.pid, time: Date.now() }));
   await assert.rejects(() => quiet(() => cmdUndo({ cwd: dir, yes: true })), /another agent-ctrlz/);
   assert.equal(read(dir, 'x.txt'), 'x\n');
   fs.rmSync(path.join(repo.stateDir, 'apply.lock'));
