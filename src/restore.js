@@ -356,7 +356,7 @@ export function applyTree(repo, fromTree, toTree, { changes, keep = new Set(), k
     const tmp = path.join(repo.stateDir, `restore.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
     try {
       const env = { GIT_INDEX_FILE: tmp, ...RAW_ENV };
-      git([...RAW_CONFIG, 'read-tree', toTree], { cwd: repo.top, env });
+      git([...RAW_CONFIG, 'read-tree', toTree], { cwd: repo.top, env, shielded: true });
       // A directory that must become a file: plan() made sure it only holds
       // files that were just deleted, so it is empty now (or holds empty dirs).
       for (const p of write) {
@@ -367,6 +367,7 @@ export function applyTree(repo, fromTree, toTree, { changes, keep = new Set(), k
       git([...RAW_CONFIG, 'checkout-index', '-f', '-z', '--stdin'], {
         cwd: repo.top,
         env,
+        shielded: true,
         input: write.join('\0') + '\0',
       });
     } finally {

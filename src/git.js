@@ -67,6 +67,9 @@ export function git(args, opts = {}) {
     input: opts.input,
     encoding: 'utf8',
     maxBuffer: 1024 * 1024 * 512,
+    // shielded: run git in its own process group so a Ctrl+C in the terminal
+    // can't kill it half way through writing files (we finish, then exit).
+    detached: !!opts.shielded && process.platform !== 'win32',
   });
   if (result.error) {
     if (result.error.code === 'ENOENT') {

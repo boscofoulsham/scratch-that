@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { makeRepo, write, read, exists, g, tmpDir, cli, ROOT } from './helpers.js';
+import { makeRepo, write, read, exists, g, tmpDir, cli, ROOT, tree } from './helpers.js';
 import { openRepo, listCheckpoints, snapshot } from '../src/repo.js';
 import { handleHook } from '../src/hook.js';
 import { cmdUndo, cmdRedo } from '../src/commands.js';
@@ -419,4 +419,47 @@ test('a write that sneaks in after the last re-check is caught by the final byte
   assert.equal(r.code, 1, r.output);
   assert.match(r.output, /src\/app\.js \(changed after it was saved\)/);
   assert.equal(read(dir, 'src/app.js'), 'RACE\n');
+});
+
+test('Ctrl+C from the terminal (whole process group) during apply: the step finishes and redo works', { ...T, skip: process.platform === 'win32' }, async () => {
+  const { spawn } = await import('node:child_process');
+  const dir = makeRepo();
+  // The undo has to write thousands of files back (git checkout-index), so
+  // the signal lands while git is writing.
+  for (let i = 0; i < 6000; i++) write(dir, `gen/f${i}.txt`, `c${i}\n`);
+  const before = tree(dir);
+  turn(dir, 'big', () => {
+    fs.rmSync(path.join(dir, 'gen'), { recursive: true });
+    write(dir, 'src/app.js', 'agent\n');
+  });
+  const after = tree(dir);
+  const sd = path.join(dir, '.git', 'agent-ctrlz');
+  const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'undo', '--yes'], {
+    cwd: dir,
+    stdio: 'ignore',
+    detached: true, // own process group, like a terminal job
+  });
+  await new Promise((resolve) => {
+    const iv = setInterval(() => {
+      if (fs.existsSync(path.join(dir, 'gen'))) {
+        clearInterval(iv);
+        setTimeout(() => {
+          try {
+            process.kill(-p.pid, 'SIGINT'); // what Ctrl+C does
+          } catch {
+            /* already done */
+          }
+        }, 5);
+      }
+    }, 1);
+    p.on('exit', () => {
+      clearInterval(iv);
+      resolve();
+    });
+  });
+  assert.deepEqual(tree(dir), before, 'undo did not finish as one step');
+  assert.equal(fs.existsSync(path.join(sd, 'apply.lock')), false, 'lock left behind');
+  const r = cli(['redo', '--yes'], { cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(tree(dir), after);
 });
