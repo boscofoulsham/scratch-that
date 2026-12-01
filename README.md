@@ -29,7 +29,7 @@ Undo to the state before turn #1 (0s ago, claude): "tidy up the api module and u
   delete   src/users.js
 Files ignored by .gitignore that are in no checkpoint are not touched.
 
-Your previous files were saved as a checkpoint (id 5); `npx agent-ctrlz restore 5` brings them back.
+Every file this changed was saved first, as checkpoint 5; `npx agent-ctrlz restore 5` brings them back.
 Done. npx agent-ctrlz redo puts it back.
 ```
 
@@ -68,7 +68,9 @@ No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It sa
 
 `undo`, `redo`, `restore` and `prune` ask before changing anything. `--yes` skips the question and `--dry-run` only shows the plan. With no terminal attached and no `--yes`, they print the plan and change nothing. If files change while the question is on screen, nothing is applied and you're asked to run it again.
 
-`undo`, `redo` and `restore` refuse to replace a folder with a file when that folder holds files that are in no checkpoint (ignored files) or a nested git repo. `--force` lets them go ahead for ignored files, after saving them in the safety checkpoint. Nested repos are never touched.
+`undo`, `redo` and `restore` refuse to replace a folder with a file when that folder holds files that are in no checkpoint (ignored files) or a nested git repo. `--force` lets them go ahead for ignored files, after saving them in the safety checkpoint. Nested repos are never touched: files inside any folder that has its own `.git`, and files git couldn't read, are left as they are and listed as "Not touching" in the plan.
+
+Only one undo, redo or restore runs at a time per work tree. If one is killed, its lock is cleared as soon as its process is gone. Ctrl+C during the apply step lets that step finish first, so you never end up with half a tree.
 
 ## How it works
 
@@ -81,8 +83,8 @@ No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It sa
   | Codex CLI | `.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) | `UserPromptSubmit`, `Stop` |
   | Gemini CLI | `.gemini/settings.json` (or `~/.gemini/settings.json`) | `BeforeAgent`, `AfterAgent` |
 
-  The hook reads the JSON event on stdin and prints nothing (or `{}` for Gemini CLI, which wants JSON), so nothing gets added to the model's context. It exits 0, or 1 with a one-line message if a checkpoint could not be written, which Claude Code and Gemini CLI document as a non-blocking error. It never exits 2, so it can't block a prompt. On a busy shared Linux machine the median hook run took 0.4 s in a small repo and 0.6 s in a 20,000-file repo. The first run in a repo is slower (1.2 s for the 20,000 files) because it hashes every file once.
-- **Undo** compares the current tree with the target tree and only writes the files that differ. It uses `git checkout-index` from another temporary index, so file modes and symlinks come back too. It deletes files the agent created and removes directories left empty (but not empty directories that existed at the target time). It doesn't delete a file that the target state's `.gitignore` would have ignored. Before changing anything it saves the current state, including any ignored file it is about to overwrite, as a checkpoint. That's what makes `redo` possible. Files changed after the agent's last turn (probably your own edits) are flagged in the plan.
+  The hook reads the JSON event on stdin and prints nothing (or `{}` for Gemini CLI, which wants JSON), so nothing gets added to the model's context. It exits 0, or 1 with a one-line message if a checkpoint could not be written (including when the agent never finishes sending the event: the wait is 10 s, settable with `AGENT_CTRLZ_STDIN_TIMEOUT_MS`), which Claude Code and Gemini CLI document as a non-blocking error. It never exits 2, so it can't block a prompt. On a busy shared Linux machine the median hook run took 0.4 s in a small repo and 0.6 s in a 20,000-file repo. The first run in a repo is slower (1.2 s for the 20,000 files) because it hashes every file once.
+- **Undo** compares the current tree with the target tree and only writes the files that differ. It uses `git checkout-index` from another temporary index, so file modes and symlinks come back too. It deletes files the agent created and removes directories left empty (but not empty directories that existed at the target time). It doesn't delete a file that the target state's `.gitignore` would have ignored. Before changing anything it saves the current state, including any ignored file it is about to overwrite, as a checkpoint. That's what makes `redo` possible. As a last check, it hashes every existing file it is about to overwrite or delete and compares the hash with that checkpoint. If any file isn't saved byte for byte, nothing is applied. Files changed after the agent's last turn (probably your own edits) are flagged in the plan.
 - **Not a git repo?** agent-ctrlz refuses and tells you to run `git init`. There's no hidden shadow repo, because without a `.gitignore` you'd end up snapshotting `node_modules` and build output.
 
 Docs the hook formats were checked against (December 2026): [Claude Code hooks](https://code.claude.com/docs/en/hooks), [Codex hooks](https://developers.openai.com/codex/hooks), [Gemini CLI hooks](https://geminicli.com/docs/hooks/).
@@ -92,7 +94,10 @@ Docs the hook formats were checked against (December 2026): [Claude Code hooks](
 - **Only files, not git history or chat.** If the agent commits, switches branch or stages files, undo doesn't reverse that. It only restores working-tree files. It doesn't rewind the conversation either.
 - **Ignored files are invisible.** If an agent edits or deletes a `.gitignore`d file (`.env`, say), undo can't bring it back. Ignored files the agent creates are left in place.
 - **Undo restores the whole tree, your edits included.** Files you changed after the agent's turn are flagged in the plan and saved first. But redo is all or nothing: getting your edits back also brings back the agent's changes. To get just one file back, use `restore <id>` and copy the file, or run `git show <tree>:<path>`.
-- **Nested git repos and submodules are skipped.** A nested repo with no commits, or a file git can't read, is left out of the snapshot, and the checkpoint records it as skipped.
+- **Nested git repos and submodules are skipped.** A nested repo with no commits, or a file git can't read, is left out of the snapshot, and the checkpoint records it as skipped. Undo leaves those paths alone, so an agent's change inside a nested repo isn't undone.
+- **Once a file is in the snapshots, it stays there.** This happens to a file you track, or one that was un-ignored for a while (for example, an agent briefly rewrote `.gitignore`). Every later checkpoint keeps a copy for as long as the file exists, even if it's ignored again. If that's `.env`, your secrets are now stored in `refs/agent-ctrlz/*` in your local `.git`. They're never pushed unless you push those refs on purpose. `prune`, then `git gc`, removes them once the file is deleted or the old checkpoints are gone.
+- **Case-only renames with `core.ignorecase=true`.** On a case-sensitive disk with that setting, the first snapshot after renaming `notes.md` to `Notes.md` can miss the file. The next snapshot has it again. Not tested on a real case-insensitive disk (macOS/Windows default).
+- **A tiny race remains.** The final hash check and the write are separate steps. A program writing the same file in the microseconds between them could still lose that write, as with `git checkout`.
 - **Byte-exact restores need git 2.40+** when `.gitattributes` sets line endings or filters (agent-ctrlz turns them off with `GIT_ATTR_SOURCE`, which older git ignores). Rules in `.git/info/attributes` still apply. git 2.26+ is needed overall.
 - **One timeline per work tree.** If two agents work in the same folder, undoing to before one agent's turn also undoes whatever the other one did after it. Linked `git worktree`s each get their own timeline.
 - **Disk use.** Every changed file is stored as a git object, large untracked files included. `prune` deletes old checkpoints, and git reclaims the space at its next `gc` (by default it keeps unreachable objects for 2 weeks).
