@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { git } from './git.js';
+import { git, gitRaw, RAW_CONFIG, RAW_ENV } from './git.js';
 
 export const REF_ROOT = 'refs/agent-ctrlz';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -10,29 +10,43 @@ export class NotARepoError extends Error {}
 
 /**
  * Find the git work tree that contains `dir`.
- * Returns null when `dir` is not inside a git work tree.
+ * Returns null when `dir` is not inside a git work tree. Other git failures
+ * (for example "dubious ownership") are thrown with git's own message.
  */
 export function findRepo(dir) {
-  const out = git(
-    ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'],
-    { cwd: dir, allowFail: true },
-  );
-  if (!out) return null;
-  const [top, gitDir, commonRaw] = out.trim().split('\n');
+  const r = gitRaw(['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'], { cwd: dir });
+  if (r.status !== 0) {
+    if (/not a git repository|must be run in a work tree|this operation must be run in a work tree/i.test(r.stderr)) {
+      return null;
+    }
+    if (!fs.existsSync(dir)) return null;
+    throw new Error(r.stderr.trim() || `git rev-parse failed in ${dir}`);
+  }
+  const [top, gitDir, commonRaw] = r.stdout.trim().split('\n');
   if (!top || !gitDir) return null;
   const commonDir = path.resolve(dir, commonRaw);
-  // Linked worktrees share refs with the main repo, so each worktree gets its
-  // own namespace: "main" for the main work tree, the worktree name otherwise.
+  // Linked worktrees share refs with the main repo, so each gets its own
+  // namespace. The main work tree uses "main"; a linked one uses
+  // "wt-<name>-<hash of its worktree id>", which cannot collide with "main"
+  // or with another worktree whose name differs only by punctuation. The
+  // worktree id (the folder name under .git/worktrees) survives `git worktree move`.
   const isLinked = path.resolve(gitDir) !== path.resolve(commonDir);
-  const key = isLinked ? sanitize(path.basename(gitDir)) : 'main';
+  let key = 'main';
+  if (isLinked) {
+    const id = path.basename(gitDir);
+    const hash = crypto.createHash('sha1').update(id).digest('hex').slice(0, 10);
+    key = `wt-${sanitize(id)}-${hash}`;
+  }
   const stateDir = path.join(gitDir, 'agent-ctrlz');
   return {
     top,
     gitDir,
+    commonDir,
     key,
     refPrefix: `${REF_ROOT}/${key}/`,
     stateDir,
     statePath: path.join(stateDir, 'state.json'),
+    privateIndex: path.join(stateDir, 'private-index'),
   };
 }
 
@@ -49,7 +63,7 @@ export function openRepo(dir) {
 }
 
 function sanitize(s) {
-  return s.replace(/[^A-Za-z0-9._-]/g, '_') || 'wt';
+  return s.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40) || 'wt';
 }
 
 function tmpIndexPath(repo) {
@@ -68,51 +82,142 @@ function cleanupIndex(file) {
   }
 }
 
-/**
- * Write the current state of the working tree (tracked + untracked files,
- * minus anything .gitignore'd) into the object database and return its tree id.
- *
- * Uses a private temporary index (GIT_INDEX_FILE), so the user's index, HEAD
- * and branches are never touched. The user's index is copied first only to
- * reuse its stat cache, which keeps this fast on big repos.
- */
-export function snapshotTree(repo) {
-  const tmp = tmpIndexPath(repo);
+// Paths git refuses to add. Each is excluded and the add is retried, so one
+// odd folder (a nested repo with no commits, an unreadable file) can't stop
+// every checkpoint.
+const SKIP_PATTERNS = [
+  /error: '(.+?)\/?' does not have a commit checked out/,
+  /error: open\("(.+?)"\): Permission denied/,
+  /error: unable to index file '?(.+?)'?$/m,
+  /error: read error while indexing (.+?):/,
+  /warning: could not open directory '(.+?)\/?': Permission denied/,
+];
+
+function lsFiles(cwd, env) {
+  const out = git(['ls-files', '-z'], { cwd, env });
+  return out.split('\0').filter(Boolean);
+}
+
+function isFileOrLink(abs) {
   try {
-    const attempt = (seedFromRealIndex) => {
+    const st = fs.lstatSync(abs);
+    return !st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write the current state of the working tree into the object database.
+ * Returns { tree, emptyDirs, skipped }.
+ *
+ * What is captured: every file git would add (tracked + untracked, minus
+ * .gitignore'd ones), PLUS every path that was in a previous snapshot or is
+ * tracked in the user's index, even if it is ignored now, PLUS `forcePaths`.
+ * So a .gitignore change can never make a file drop out of the snapshots.
+ *
+ * How: a private index (GIT_INDEX_FILE) that agent-ctrlz keeps across runs in
+ * .git/agent-ctrlz/, so the user's index, HEAD and branches are never touched,
+ * stat data from earlier runs keeps this fast, and the user's
+ * assume-unchanged / skip-worktree flags don't hide files. File bytes are
+ * stored raw (see RAW_CONFIG).
+ */
+export function snapshot(repo, { forcePaths = [] } = {}) {
+  const tmp = tmpIndexPath(repo);
+  const env = { GIT_INDEX_FILE: tmp, ...RAW_ENV };
+  const run = (args, opts = {}) => gitRaw([...RAW_CONFIG, ...args], { cwd: repo.top, env, ...opts });
+  const skipped = [];
+  try {
+    const seed = (fromPrivate) => {
       cleanupIndex(tmp);
-      if (seedFromRealIndex) {
-        try {
-          const real = path.join(repo.gitDir, 'index');
-          const st = fs.statSync(real);
-          fs.copyFileSync(real, tmp);
-          // Keep the original mtime. Git's "racy clean" check compares each
-          // entry's mtime with the index file's own mtime; a fresh mtime on
-          // the copy would make git trust stale stat data and miss same-size
-          // edits made within the same second.
-          fs.utimesSync(tmp, st.atime, st.mtime);
-        } catch {
-          /* no index yet (fresh repo) - start empty */
+      if (!fromPrivate) return;
+      try {
+        const st = fs.statSync(repo.privateIndex);
+        fs.copyFileSync(repo.privateIndex, tmp);
+        // Keep the original mtime. Git's "racy clean" check compares each
+        // entry's mtime with the index file's own mtime; a fresh mtime on the
+        // copy would make git trust stale stat data and miss same-size edits
+        // made within the same second.
+        fs.utimesSync(tmp, st.atime, st.mtime);
+      } catch {
+        /* first run: start empty */
+      }
+    };
+
+    // git add with retries that exclude paths git can't add.
+    const addWithSkips = (baseArgs, input) => {
+      for (let i = 0; i < 100; i++) {
+        const excludes = skipped.map((p) => `:(exclude,literal)${p}`);
+        const args = input === undefined ? [...baseArgs, '--', '.', ...excludes] : baseArgs;
+        const r = run(args, input === undefined ? {} : { input });
+        if (r.status === 0) return r;
+        const found = SKIP_PATTERNS.map((re) => r.stderr.match(re)).find(Boolean);
+        const bad = found && found[1].replace(/\/$/, '');
+        if (!bad || skipped.includes(bad)) return r;
+        skipped.push(bad);
+        if (input !== undefined) {
+          input = input
+            .split('\0')
+            .filter((p) => p && p !== bad && !p.startsWith(`${bad}/`))
+            .join('\0');
+          if (!input) return { status: 0, stdout: '', stderr: '' };
+          input += '\0';
         }
       }
-      const env = { GIT_INDEX_FILE: tmp };
-      const added = git(['add', '--all', '--', '.'], { cwd: repo.top, env, allowFail: true });
-      if (added === null) return null;
-      return git(['write-tree'], { cwd: repo.top, env, allowFail: true });
+      return { status: 1, stderr: 'too many unreadable paths' };
     };
-    let tree = attempt(true);
-    // A copied index can be unusable (e.g. caught mid-write). Retry from empty.
-    if (!tree) tree = attempt(false);
-    if (!tree) {
-      // Surface the real error.
-      const env = { GIT_INDEX_FILE: tmp };
-      git(['add', '--all', '--', '.'], { cwd: repo.top, env });
-      tree = git(['write-tree'], { cwd: repo.top, env });
+
+    let ok = false;
+    let lastErr = '';
+    for (const fromPrivate of [true, false]) {
+      seed(fromPrivate);
+      const r = addWithSkips(['add', '--all']);
+      if (r.status === 0) {
+        ok = true;
+        break;
+      }
+      lastErr = r.stderr; // a damaged private index: retry from empty
     }
-    return tree.trim();
+    if (!ok) throw new Error(`could not snapshot the working tree: ${lastErr.trim()}`);
+
+    // Paths the user tracks (even if they match .gitignore) and forced paths.
+    const have = new Set(lsFiles(repo.top, env));
+    const userTracked = lsFiles(repo.top, {}); // the user's real index, read only
+    const extra = [...new Set([...userTracked, ...forcePaths])].filter(
+      (p) =>
+        !have.has(p) &&
+        !skipped.some((s) => p === s || p.startsWith(`${s}/`)) &&
+        isFileOrLink(path.join(repo.top, p)),
+    );
+    if (extra.length) {
+      const r = addWithSkips(['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], `${extra.join('\0')}\0`);
+      if (r.status !== 0) throw new Error(`could not snapshot ignored paths: ${r.stderr.trim()}`);
+    }
+
+    const w = run(['write-tree']);
+    if (w.status !== 0) throw new Error(`git write-tree failed: ${w.stderr.trim()}`);
+
+    // Empty directories git can't store, so undo knows not to remove them.
+    const o = run(['ls-files', '--others', '--directory', '--exclude-standard', '-z']);
+    const emptyDirs = o.status === 0
+      ? o.stdout.split('\0').filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1)).slice(0, 2000)
+      : [];
+
+    // Keep the updated index (and its stat cache) for next time.
+    try {
+      fs.renameSync(tmp, repo.privateIndex);
+    } catch {
+      /* another run won the race; fine */
+    }
+    return { tree: w.stdout.trim(), emptyDirs, skipped };
   } finally {
     cleanupIndex(tmp);
   }
+}
+
+/** Tree id of the current working tree (see snapshot). */
+export function snapshotTree(repo, opts) {
+  return snapshot(repo, opts).tree;
 }
 
 function parseSeq(ref, prefix) {
@@ -158,15 +263,20 @@ export function listCheckpoints(repo) {
 const MAX_PROMPT = 4000;
 
 /**
- * Record a checkpoint. `tree` may be passed in when it was already computed.
+ * Record a checkpoint. `snap` (a snapshot() result, or a bare tree id) may be
+ * passed in when it was already computed.
  * meta: { kind, agent, session, turn, prompt, ... }
  */
-export function createCheckpoint(repo, meta, tree = snapshotTree(repo)) {
+export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
+  const tree = typeof snap === 'string' ? snap : snap.tree;
   const record = {
     v: 1,
     time: new Date().toISOString(),
+    top: repo.top,
     ...meta,
   };
+  if (typeof snap === 'object' && snap.emptyDirs && snap.emptyDirs.length) record.emptyDirs = snap.emptyDirs;
+  if (typeof snap === 'object' && snap.skipped && snap.skipped.length) record.skipped = snap.skipped;
   if (typeof record.prompt === 'string' && record.prompt.length > MAX_PROMPT) {
     record.prompt = `${record.prompt.slice(0, MAX_PROMPT)}…`;
   }

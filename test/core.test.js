@@ -32,7 +32,8 @@ function turn(dir, prompt, edits, { agent = 'claude', session = 'sess-1' } = {})
   handleHook(agent, { ...base, hook_event_name: 'Stop', stop_hook_active: false });
 }
 
-const undo = (dir, n = 1) => quiet(() => cmdUndo({ cwd: dir, n, yes: true }));
+// n omitted = step back one turn from where we are; n given = before turn #n.
+const undo = (dir, n) => quiet(() => cmdUndo({ cwd: dir, n, yes: true }));
 const redo = (dir) => quiet(() => cmdRedo({ cwd: dir, yes: true }));
 
 test('snapshot includes untracked files, skips ignored ones, leaves index/HEAD alone', () => {
@@ -58,14 +59,11 @@ test('snapshot sees a same-size edit made in the same second (racy git)', () => 
   const T = new Date((Math.floor(Date.now() / 1000) - 100) * 1000);
   const file = path.join(dir, 'src/app.js');
   fs.utimesSync(file, T, T);
-  g(dir, 'update-index', '--refresh');
-  // The index was written in the same second as the file: git treats the
-  // entry as "racily clean" and re-reads the file instead of trusting stat.
-  const index = path.join(dir, '.git', 'index');
-  fs.utimesSync(index, T, T);
-
   const repo = openRepo(dir);
-  const t1 = snapshotTree(repo);
+  const t1 = snapshotTree(repo); // private index now caches app.js at mtime T
+  // The private index was written in the same second as the file: git must
+  // treat the entry as "racily clean" and re-read the file, not trust stat.
+  fs.utimesSync(repo.privateIndex, T, T);
   write(dir, 'src/app.js', 'console.log("v2");\n'); // same length as v1
   fs.utimesSync(file, T, T); // same second too
   const t2 = snapshotTree(repo);

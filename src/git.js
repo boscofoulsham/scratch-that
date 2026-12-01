@@ -25,6 +25,37 @@ function baseEnv(extra) {
   return { ...env, ...extra };
 }
 
+// Settings for every command that hashes or writes working-tree files, so a
+// snapshot stores the exact bytes on disk and undo writes them back unchanged:
+// no CRLF conversion, no clean/smudge filters (in-tree .gitattributes are
+// ignored via GIT_ATTR_SOURCE, git 2.40+), no fsmonitor or split index that
+// could leave files in .git or trust stale data.
+export const RAW_CONFIG = [
+  '-c', 'core.autocrlf=false',
+  '-c', 'core.safecrlf=false',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.splitIndex=false',
+];
+export const RAW_ENV = { GIT_ATTR_SOURCE: '4b825dc642cb6eb9a060e54bf8d69288fbee4904' };
+
+/** Run git and return { status, stdout, stderr } without throwing on failure. */
+export function gitRaw(args, opts = {}) {
+  const result = spawnSync('git', args, {
+    cwd: opts.cwd,
+    env: baseEnv(opts.env),
+    input: opts.input,
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 512,
+  });
+  if (result.error) {
+    if (result.error.code === 'ENOENT') {
+      throw new Error('git was not found on PATH. agent-ctrlz needs git installed.');
+    }
+    throw result.error;
+  }
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr || '' };
+}
+
 /**
  * Run git and return stdout as a string.
  * opts: cwd, env (merged), input, allowFail (return null instead of throwing)
