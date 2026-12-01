@@ -40,7 +40,8 @@ function describeTurn(t) {
 }
 
 const NO_TURNS =
-  'No checkpoints yet. Run `npx agent-ctrlz init` to install agent hooks, or `npx agent-ctrlz watch`.';
+  'No checkpoints yet. One is saved each time your agent gets a prompt (after `npx agent-ctrlz init`),\n' +
+  'or whenever files change while `npx agent-ctrlz watch` is running.';
 
 // ---------------------------------------------------------------- list
 

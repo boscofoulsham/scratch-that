@@ -23,4 +23,5 @@ jobs:
         run: |
           npm pack
           mkdir -p /tmp/smoke && cd /tmp/smoke && git init -q
-          npx --yes "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz --version
+          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz)" agent-ctrlz --version
+          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz)" agent-ctrlz list
