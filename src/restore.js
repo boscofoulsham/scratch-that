@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { git, gitRaw, RAW_CONFIG, RAW_ENV } from './git.js';
+import { git, gitRaw } from './git.js';
+import { createCheckpoint, emptyTree } from './repo.js';
+import { procStart, stillRunning } from './proc.js';
 
 const GITLINK = '160000';
 
@@ -221,32 +223,69 @@ export function plan(repo, fromTree, toTree, { force = false, skipped = [] } = {
   return { changes, keep, nested, excluded, forcePaths: [...new Set(forcePaths)], blocked };
 }
 
-/** Git object id of a file or symlink's current bytes, as git would hash it raw. */
-function blobId(abs, algo) {
+const algoOf = (repo) => (repo.objectFormat === 'sha256' ? 'sha256' : 'sha1');
+
+// One read buffer shared by every hash, so checking 20,000 files doesn't
+// allocate 20,000 buffers.
+const READ_BUF = Buffer.alloc(1024 * 1024);
+
+/**
+ * Git object id of a file or symlink's current bytes, hashed raw (as
+ * `git hash-object --no-filters` would). null if it changed while being read
+ * or isn't a regular file or symlink.
+ */
+export function blobId(abs, algo) {
   const st = fs.lstatSync(abs);
   const h = crypto.createHash(algo);
   if (st.isSymbolicLink()) {
-    const data = Buffer.from(fs.readlinkSync(abs));
+    const data = fs.readlinkSync(abs, { encoding: 'buffer' });
     h.update(`blob ${data.length}\0`);
     h.update(data);
     return h.digest('hex');
   }
+  if (!st.isFile()) return null; // a FIFO or socket: never open it (it could block)
   const fd = fs.openSync(abs, 'r');
   try {
     const size = fs.fstatSync(fd).size;
     h.update(`blob ${size}\0`);
-    const buf = Buffer.alloc(1024 * 1024);
     let total = 0;
     for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      const n = fs.readSync(fd, READ_BUF, 0, READ_BUF.length, null);
       if (!n) break;
       total += n;
-      h.update(n === buf.length ? buf : buf.subarray(0, n));
+      h.update(READ_BUF.subarray(0, n)); // update() copies, so reusing READ_BUF is safe
     }
     if (total !== size) return null; // changed while reading
     return h.digest('hex');
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** Every entry of a tree, recursively: Map path -> { mode, type, sha, size }. */
+export function treeEntries(repo, tree, { sizes = false } = {}) {
+  const args = ['ls-tree', '-r', '-z', '--full-tree'];
+  if (sizes) args.push('-l');
+  const out = git([...args, tree], { cwd: repo.top });
+  const m = new Map();
+  for (const rec of out.split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    const [mode, type, sha, size] = rec.slice(0, tab).split(/ +/);
+    m.set(rec.slice(tab + 1), { mode, type, sha, size: sizes ? Number(size) : undefined });
+  }
+  return m;
+}
+
+/** Does the file or symlink at `abs` hold exactly the content of tree entry `entry`? */
+function sameAs(abs, entry, algo) {
+  if (!entry) return false;
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink() !== (entry.mode === '120000')) return false;
+    return blobId(abs, algo) === entry.sha;
+  } catch {
+    return false;
   }
 }
 
@@ -256,16 +295,12 @@ function blobId(abs, algo) {
  * (the safety checkpoint). Returns a list of problems; empty means safe.
  */
 export function verifyRecoverable(repo, savedTree, p) {
-  const fmt = gitRaw(['rev-parse', '--show-object-format'], { cwd: repo.top });
-  const algo = fmt.status === 0 && fmt.stdout.trim() === 'sha256' ? 'sha256' : 'sha1';
-  const saved = new Map();
-  const out = git(['ls-tree', '-r', '-z', '--full-tree', savedTree], { cwd: repo.top });
-  for (const rec of out.split('\0')) {
-    if (!rec) continue;
-    const tab = rec.indexOf('\t');
-    const [mode, , sha] = rec.slice(0, tab).split(' ');
-    saved.set(rec.slice(tab + 1), { mode, sha });
+  let algo = repo.objectFormat ? algoOf(repo) : null;
+  if (!algo) {
+    const fmt = gitRaw(['rev-parse', '--show-object-format'], { cwd: repo.top });
+    algo = fmt.status === 0 && fmt.stdout.trim() === 'sha256' ? 'sha256' : 'sha1';
   }
+  const saved = treeEntries(repo, savedTree);
   const problems = [];
   const check = (rel) => {
     const abs = path.join(repo.top, rel);
@@ -316,66 +351,22 @@ export function verifyRecoverable(repo, savedTree, p) {
   return problems;
 }
 
+/** Remove folders above `file` that are now empty. Returns the ones removed. */
 function removeEmptyParents(top, file, keepDirs) {
+  const removed = [];
   let dir = path.dirname(file);
   while (dir.startsWith(top) && dir !== top) {
     const rel = path.relative(top, dir).split(path.sep).join('/');
-    if (keepDirs.has(rel)) return;
+    if (keepDirs.has(rel)) break;
     try {
       fs.rmdirSync(dir);
     } catch {
-      return; // not empty (or already gone)
+      break; // not empty (or already gone)
     }
+    removed.push(rel);
     dir = path.dirname(dir);
   }
-}
-
-/**
- * Make the working tree match `toTree`, given that it currently matches
- * `fromTree`. Only paths that differ are written or removed; paths in `keep`
- * and nested repos are left alone. Directories in `keepDirs` are never
- * removed. The user's index and HEAD are not touched.
- */
-export function applyTree(repo, fromTree, toTree, { changes, keep = new Set(), keepDirs = new Set() } = {}) {
-  const todo = changes || actionable(diffTrees(repo, fromTree, toTree));
-
-  // 1. Remove files that should not exist in the target. Done first so that a
-  //    file can be replaced by a directory of the same name.
-  for (const c of todo) {
-    if (c.status !== 'D' || keep.has(c.path)) continue;
-    const abs = path.join(repo.top, c.path);
-    fs.rmSync(abs, { force: true });
-    removeEmptyParents(repo.top, abs, keepDirs);
-  }
-
-  // 2. Write files that are new or changed, raw bytes and the right mode,
-  //    using a private index loaded with the target tree.
-  const write = todo.filter((c) => c.status !== 'D').map((c) => c.path);
-  if (write.length) {
-    fs.mkdirSync(repo.stateDir, { recursive: true });
-    const tmp = path.join(repo.stateDir, `restore.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
-    try {
-      const env = { GIT_INDEX_FILE: tmp, ...RAW_ENV };
-      git([...RAW_CONFIG, 'read-tree', toTree], { cwd: repo.top, env, shielded: true });
-      // A directory that must become a file: plan() made sure it only holds
-      // files that were just deleted, so it is empty now (or holds empty dirs).
-      for (const p of write) {
-        const abs = path.join(repo.top, p);
-        const st = lstat(abs);
-        if (st && st.isDirectory()) removeEmptyTree(abs);
-      }
-      git([...RAW_CONFIG, 'checkout-index', '-f', '-z', '--stdin'], {
-        cwd: repo.top,
-        env,
-        shielded: true,
-        input: write.join('\0') + '\0',
-      });
-    } finally {
-      fs.rmSync(tmp, { force: true });
-      fs.rmSync(`${tmp}.lock`, { force: true });
-    }
-  }
-  return todo;
+  return removed;
 }
 
 /** Remove a directory tree that contains only empty directories. Throws otherwise. */
@@ -385,4 +376,572 @@ function removeEmptyTree(abs) {
     removeEmptyTree(path.join(abs, e.name));
   }
   fs.rmdirSync(abs);
+}
+
+// Trash folders of applies running in this process (so recovery skips them).
+const ACTIVE = new Set();
+
+// link() can fail like this on file systems without hard links, or when .git
+// is on another file system than the work tree; then copy instead.
+const NO_LINK = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS', 'EMLINK', 'EACCES']);
+// Blobs above this size are streamed from git straight into their file.
+const BIG_BLOB = 64 * 1024 * 1024;
+
+/**
+ * One undo / redo / restore being applied. Nothing is ever written over or
+ * deleted in place:
+ *   - Every file or symlink that has to go (deleted, or replaced by new
+ *     content) is first renamed into .git/agent-ctrlz/trash/<op>/files/. A
+ *     rename is atomic, so a program saving the file at that moment either
+ *     saved before it (and its bytes are in the trash) or saves after it (and
+ *     its file is simply new, left alone or moved aside like any other).
+ *   - The moved copy is then hashed. Only if it matches the safety checkpoint
+ *     byte for byte is it deleted. Otherwise it is kept and, at the end, saved
+ *     as a "rescued" checkpoint.
+ *   - New content is written to a staging folder first (straight from git's
+ *     object store, raw bytes), then hard-linked into place. link() never
+ *     replaces an existing file: if something appeared at the path meanwhile,
+ *     it is moved aside (and kept if it isn't saved) and the link is retried.
+ *   - If the process is killed part way, the trash folder is still there; the
+ *     next undo/redo/restore/list saves whatever is in it (recoverInterrupted).
+ */
+class Apply {
+  constructor(repo, savedTree, targetTree) {
+    this.repo = repo;
+    this.algo = algoOf(repo);
+    this.savedTree = savedTree;
+    this.targetTree = targetTree;
+    this.saved = treeEntries(repo, savedTree);
+    this.id = `${Date.now().toString(36)}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+    this.dir = path.join(repo.stateDir, 'trash', this.id);
+    this.rescued = []; // [{ rel, file }] kept because they don't match the safety checkpoint
+    this.skipped = []; // [{ path, reason }]
+    this.touched = false; // has the work tree been changed yet?
+    this.okDirs = new Set(); // work tree folders checked to be real folders
+    this.trashDirs = new Set();
+    this.n = 0;
+    fs.mkdirSync(path.join(this.dir, 'stage'), { recursive: true });
+    fs.writeFileSync(
+      path.join(this.dir, 'op.json'),
+      `${JSON.stringify({ pid: process.pid, start: procStart(process.pid), savedTree, targetTree, time: new Date().toISOString() })}\n`,
+    );
+    ACTIVE.add(this.id);
+  }
+
+  abs(rel) {
+    return path.join(this.repo.top, ...rel.split('/'));
+  }
+
+  skip(rel, reason) {
+    this.skipped.push({ path: rel, reason });
+  }
+
+  /**
+   * Write the target content of every path in `writes` to the staging folder.
+   * Runs before anything in the work tree changes, so a git error or a full
+   * disk here leaves the work tree untouched. Returns Map rel -> { file } or
+   * { link: Buffer }.
+   */
+  stage(writes) {
+    const staged = new Map();
+    if (!writes.length) return staged;
+    const entries = treeEntries(this.repo, this.targetTree, { sizes: true });
+    const bySha = new Map();
+    for (const rel of writes) {
+      const e = entries.get(rel);
+      if (!e || e.type !== 'blob') throw new Error(`${rel} is not a file in the target checkpoint`);
+      if (!bySha.has(e.sha)) bySha.set(e.sha, { size: e.size, items: [] });
+      bySha.get(e.sha).items.push({ rel, mode: e.mode });
+    }
+    const stageFile = (mode) => ({
+      file: path.join(this.dir, 'stage', String(this.n++)),
+      mode: mode === '100755' ? 0o777 : 0o666, // the umask applies, as with git checkout
+    });
+    const writeAll = (items, data) => {
+      for (const it of items) {
+        if (it.mode === '120000') {
+          staged.set(it.rel, { link: Buffer.from(data) });
+        } else {
+          const s = stageFile(it.mode);
+          fs.writeFileSync(s.file, data, { flag: 'wx', mode: s.mode });
+          staged.set(it.rel, { file: s.file });
+        }
+      }
+    };
+    let batch = [];
+    let batchBytes = 0;
+    const flush = () => {
+      if (!batch.length) return;
+      // cat-file --batch prints raw blob bytes: no filters, no line-ending changes.
+      const buf = git(['cat-file', '--batch'], {
+        cwd: this.repo.top,
+        input: `${batch.join('\n')}\n`,
+        encoding: 'buffer',
+        maxBuffer: batchBytes + batch.length * 200 + 1024 * 1024,
+        shielded: true,
+      });
+      let pos = 0;
+      for (const sha of batch) {
+        const nl = buf.indexOf(10, pos);
+        const [id, type, size] = buf.toString('utf8', pos, nl).split(' ');
+        if (id !== sha || type !== 'blob') throw new Error(`git cat-file could not read ${sha} (${type || 'missing'})`);
+        const start = nl + 1;
+        writeAll(bySha.get(sha).items, buf.subarray(start, start + Number(size)));
+        pos = start + Number(size) + 1;
+      }
+      batch = [];
+      batchBytes = 0;
+    };
+    for (const [sha, { size, items }] of bySha) {
+      if (size > BIG_BLOB && items.every((it) => it.mode !== '120000')) {
+        this.stageBig(sha, size, items, stageFile, staged);
+        continue;
+      }
+      if (batch.length && batchBytes + size > BIG_BLOB) flush();
+      batch.push(sha);
+      batchBytes += size;
+    }
+    flush();
+    return staged;
+  }
+
+  stageBig(sha, size, items, stageFile, staged) {
+    let first = null;
+    for (const it of items) {
+      const s = stageFile(it.mode);
+      if (!first) {
+        const fd = fs.openSync(s.file, 'wx', s.mode);
+        try {
+          git(['cat-file', 'blob', sha], { cwd: this.repo.top, stdio: ['ignore', fd, 'pipe'], shielded: true });
+          if (fs.fstatSync(fd).size !== size) throw new Error(`git cat-file wrote the wrong size for ${sha}`);
+        } finally {
+          fs.closeSync(fd);
+        }
+        first = s.file;
+      } else {
+        fs.copyFileSync(first, s.file, fs.constants.COPYFILE_EXCL);
+        fs.chmodSync(s.file, s.mode & ~process.umask());
+      }
+      staged.set(it.rel, { file: s.file });
+    }
+  }
+
+  /** A free spot in the trash for `rel`. */
+  slotFor(rel) {
+    for (let k = 0; ; k++) {
+      const base = path.join(this.dir, k ? `files.${k}` : 'files');
+      const file = path.join(base, ...rel.split('/'));
+      if (lstat(file)) continue; // already used by an earlier move in this run
+      const parent = path.dirname(file);
+      if (!this.trashDirs.has(parent)) {
+        try {
+          fs.mkdirSync(parent, { recursive: true });
+        } catch (e) {
+          if (e.code === 'EEXIST' || e.code === 'ENOTDIR') continue;
+          throw e;
+        }
+        this.trashDirs.add(parent);
+      }
+      if (lstat(parent)?.isDirectory()) return { rel, file };
+    }
+  }
+
+  /** Move the file or symlink at `rel` into the trash. Returns its slot, or null if it was gone. */
+  displace(rel, abs) {
+    const slot = this.slotFor(rel);
+    try {
+      fs.renameSync(abs, slot.file);
+    } catch (e) {
+      if (e.code === 'ENOENT') return null;
+      if (e.code !== 'EXDEV') throw e;
+      // .git is on another file system: park it next to the original instead
+      // (recorded first, so an interrupted run can still find it).
+      const side = path.join(path.dirname(abs), `.${path.basename(abs)}.agent-ctrlz-${this.id}-${this.n++}`);
+      fs.appendFileSync(path.join(this.dir, 'aside'), `${rel}\0${side}\0`);
+      try {
+        fs.renameSync(abs, side);
+      } catch (e2) {
+        if (e2.code === 'ENOENT') return null;
+        throw e2;
+      }
+      slot.file = side;
+    }
+    this.touched = true;
+    return slot;
+  }
+
+  /** A moved file: delete it if the safety checkpoint has exactly its bytes, else keep it. */
+  settle(slot) {
+    if (sameAs(slot.file, this.saved.get(slot.rel), this.algo)) fs.rmSync(slot.file, { force: true });
+    else this.rescued.push(slot);
+  }
+
+  /** Put a moved file back where it was, never over something new. */
+  putBack(slot, abs) {
+    try {
+      const st = fs.lstatSync(slot.file);
+      if (st.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(slot.file, { encoding: 'buffer' }), abs);
+      else fs.linkSync(slot.file, abs);
+      fs.rmSync(slot.file, { force: true });
+      return;
+    } catch {
+      /* try a rename below */
+    }
+    try {
+      if (!lstat(abs)) {
+        fs.renameSync(slot.file, abs);
+        return;
+      }
+    } catch {
+      /* keep it */
+    }
+    this.rescued.push(slot); // couldn't put it back: keep it, it gets saved
+  }
+
+  /** 'ok' when every parent of `rel` is a real folder, 'missing' or 'not-dir' otherwise. */
+  parents(rel) {
+    const parts = rel.split('/');
+    let cur = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      if (this.okDirs.has(cur)) continue;
+      const st = lstat(this.abs(cur));
+      if (!st) return 'missing';
+      if (!st.isDirectory()) return 'not-dir';
+      this.okDirs.add(cur);
+    }
+    return 'ok';
+  }
+
+  remove(rel, keepDirs) {
+    const where = this.parents(rel);
+    if (where === 'missing') return; // already gone
+    if (where === 'not-dir') return this.skip(rel, 'a folder above it was replaced by a file or link while this ran');
+    const abs = this.abs(rel);
+    const st = lstat(abs);
+    if (!st || st.isDirectory()) return; // gone, or a folder made here since: left alone
+    const slot = this.displace(rel, abs);
+    if (slot) this.settle(slot);
+    for (const d of removeEmptyParents(this.repo.top, abs, keepDirs)) this.okDirs.delete(d);
+  }
+
+  /** Make every parent of `rel` a folder. Something in the way (made since the checks) is moved aside first. */
+  makeParents(rel) {
+    const parts = rel.split('/');
+    let cur = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      if (this.okDirs.has(cur)) continue;
+      const abs = this.abs(cur);
+      let st = lstat(abs);
+      if (st && !st.isDirectory()) {
+        const slot = this.displace(cur, abs);
+        if (slot) this.settle(slot);
+        st = lstat(abs);
+      }
+      if (!st) {
+        try {
+          fs.mkdirSync(abs);
+          this.touched = true;
+        } catch (e) {
+          if (e.code !== 'EEXIST') throw e;
+        }
+        st = lstat(abs);
+      }
+      if (!st || !st.isDirectory()) {
+        this.skip(rel, `${cur} could not be made a folder`);
+        return false;
+      }
+      this.okDirs.add(cur);
+    }
+    return true;
+  }
+
+  put(rel, src) {
+    if (!this.makeParents(rel)) return;
+    const abs = this.abs(rel);
+    let st = lstat(abs);
+    if (st && st.isDirectory()) {
+      // A folder that becomes a file. plan() made sure everything in it was
+      // deleted above, so it holds at most empty folders now.
+      try {
+        removeEmptyTree(abs);
+      } catch {
+        return this.skip(rel, 'a folder with files in it is there now');
+      }
+      st = null;
+    }
+    const old = st ? this.displace(rel, abs) : null;
+    try {
+      this.place(rel, abs, src);
+    } catch (e) {
+      if (old) this.putBack(old, abs);
+      throw e;
+    }
+    if (old) this.settle(old);
+  }
+
+  /** Create `abs` from staged content without ever replacing an existing file. */
+  place(rel, abs, src) {
+    for (let i = 0; ; i++) {
+      try {
+        if (src.link) fs.symlinkSync(src.link, abs);
+        else this.linkIn(src.file, abs);
+        this.touched = true;
+        return;
+      } catch (e) {
+        if (e.code !== 'EEXIST' || i >= 5) throw e;
+        // Something was saved at this path a moment ago: move it aside
+        // (it is kept unless its bytes are saved), then try again.
+        const st = lstat(abs);
+        if (st && st.isDirectory()) return this.skip(rel, 'a folder was made at this path while this ran');
+        const slot = st ? this.displace(rel, abs) : null;
+        if (slot) this.settle(slot);
+      }
+    }
+  }
+
+  linkIn(stageFile, abs) {
+    if (!this.copyOnly) {
+      try {
+        fs.linkSync(stageFile, abs);
+        return;
+      } catch (e) {
+        if (!NO_LINK.has(e.code)) throw e;
+        this.copyOnly = true;
+      }
+    }
+    // COPYFILE_EXCL: fails with EEXIST instead of replacing.
+    fs.copyFileSync(stageFile, abs, fs.constants.COPYFILE_EXCL);
+  }
+
+  /** Save anything kept, then remove this run's trash folder. */
+  finish(meta) {
+    const checkpoints = this.rescued.length ? saveRescued(this.repo, this.savedTree, this.rescued, meta) : [];
+    fs.rmSync(this.dir, { recursive: true, force: true });
+    try {
+      fs.rmdirSync(path.dirname(this.dir));
+    } catch {
+      /* other runs' folders are still there */
+    }
+    return checkpoints;
+  }
+}
+
+/**
+ * Make the working tree match `toTree`, given that it currently matches
+ * `fromTree` (the safety checkpoint, just saved). Only paths that differ are
+ * written or removed; paths in `keep` and nested repos are left alone.
+ * Directories in `keepDirs` are never removed. The user's index and HEAD are
+ * not touched. See class Apply for how nothing is ever lost.
+ *
+ * Returns { rescued: [paths], skipped: [{ path, reason }], checkpoints }.
+ * On failure throws, with err.touched (false: the work tree was not changed)
+ * and err.result.
+ */
+export function applyTree(repo, fromTree, toTree, { changes, keep = new Set(), keepDirs = new Set(), meta = {} } = {}) {
+  const todo = (changes || actionable(diffTrees(repo, fromTree, toTree))).filter(
+    (c) => !(c.status === 'D' && keep.has(c.path)),
+  );
+  const op = new Apply(repo, fromTree, toTree);
+  try {
+    return runApply(op, todo, keepDirs, meta);
+  } finally {
+    ACTIVE.delete(op.id);
+  }
+}
+
+function runApply(op, todo, keepDirs, meta) {
+  const deletes = todo.filter((c) => c.status === 'D').map((c) => c.path).sort();
+  const writes = todo.filter((c) => c.status !== 'D').map((c) => c.path).sort();
+  let failure = null;
+  try {
+    const staged = op.stage(writes);
+    // Deletes first, so a file can be replaced by a folder of the same name.
+    for (const rel of deletes) op.remove(rel, keepDirs);
+    for (const rel of writes) op.put(rel, staged.get(rel));
+  } catch (e) {
+    failure = e;
+  }
+  let checkpoints = [];
+  try {
+    checkpoints = op.finish(meta);
+  } catch (e) {
+    const msg = `could not save the files that changed while this ran (${e.message}). They are kept in ${op.dir}`;
+    if (failure) failure.message += `; also ${msg}`;
+    else failure = new Error(msg);
+  }
+  const result = { rescued: op.rescued.map((s) => s.rel), skipped: op.skipped, checkpoints };
+  if (failure) {
+    failure.touched = op.touched;
+    failure.result = result;
+    throw failure;
+  }
+  return result;
+}
+
+/**
+ * Save files kept aside as one or more "rescued" checkpoints: `baseTree`
+ * (the safety checkpoint) with each kept file's raw bytes in place. A path
+ * kept twice (moved aside, then something new saved there and moved aside
+ * too) goes into a second checkpoint, so no version is dropped.
+ */
+export function saveRescued(repo, baseTree, slots, meta = {}) {
+  const base = baseTree || emptyTree(repo);
+  let baseEntries = new Map();
+  try {
+    baseEntries = treeEntries(repo, base);
+  } catch {
+    /* unreadable base: the kept files alone */
+  }
+  const records = [];
+  const plain = [];
+  for (const s of slots) {
+    const st = lstat(s.file);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      const sha = git(['hash-object', '-w', '--stdin'], {
+        cwd: repo.top,
+        input: fs.readlinkSync(s.file, { encoding: 'buffer' }),
+        shielded: true,
+      }).trim();
+      records.push({ ...s, mode: '120000', sha });
+    } else if (st.isFile()) {
+      plain.push({ ...s, mode: st.mode & 0o111 ? '100755' : '100644' });
+    }
+  }
+  for (let i = 0; i < plain.length; i += 200) {
+    const chunk = plain.slice(i, i + 200);
+    // --no-filters: the bytes exactly as they are, whatever the attributes say.
+    const ids = git(['hash-object', '-w', '--no-filters', '--', ...chunk.map((p) => p.file)], {
+      cwd: repo.top,
+      shielded: true,
+    })
+      .trim()
+      .split('\n');
+    chunk.forEach((p, j) => records.push({ ...p, sha: ids[j] }));
+  }
+  const zero = '0'.repeat(algoOf(repo) === 'sha256' ? 64 : 40);
+  const checkpoints = [];
+  let left = records;
+  while (left.length) {
+    const seen = new Set();
+    const now = [];
+    const later = [];
+    for (const r of left) {
+      if (seen.has(r.rel)) later.push(r);
+      else now.push(r);
+      seen.add(r.rel);
+    }
+    const idx = path.join(repo.stateDir, `index.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
+    try {
+      const env = { GIT_INDEX_FILE: idx };
+      git(['read-tree', base], { cwd: repo.top, env, shielded: true });
+      let input = '';
+      for (const r of now) {
+        // A kept file replaces whatever the base has at a parent path or below it.
+        const parts = r.rel.split('/');
+        for (let k = 1; k < parts.length; k++) {
+          const p = parts.slice(0, k).join('/');
+          if (baseEntries.has(p)) input += `0 ${zero}\t${p}\0`;
+        }
+        for (const key of baseEntries.keys()) if (key.startsWith(`${r.rel}/`)) input += `0 ${zero}\t${key}\0`;
+        input += `${r.mode} ${r.sha}\t${r.rel}\0`;
+      }
+      git(['update-index', '-z', '--index-info'], { cwd: repo.top, env, input, shielded: true });
+      const tree = git(['write-tree'], { cwd: repo.top, env, shielded: true }).trim();
+      checkpoints.push(
+        createCheckpoint(
+          repo,
+          { kind: 'rescued', agent: 'agent-ctrlz', note: meta.note || 'files that changed while undo/redo/restore ran', paths: now.map((r) => r.rel).slice(0, 100) },
+          tree,
+        ),
+      );
+    } finally {
+      fs.rmSync(idx, { force: true });
+      fs.rmSync(`${idx}.lock`, { force: true });
+    }
+    left = later;
+  }
+  for (const r of records) fs.rmSync(r.file, { force: true });
+  return checkpoints;
+}
+
+function listTrash(base, rel, out) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(path.join(base, rel), { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    const child = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) listTrash(base, child, out);
+    else out.push({ rel: child, file: path.join(base, child) });
+  }
+}
+
+/**
+ * An undo/redo/restore that was killed part way leaves its trash folder
+ * behind. Files in it whose bytes are in that run's safety checkpoint are
+ * deleted; anything else is saved as a "rescued" checkpoint. Call only while
+ * holding the apply lock. Returns [{ id, kept, checkpoints }].
+ */
+export function recoverInterrupted(repo) {
+  const root = path.join(repo.stateDir, 'trash');
+  let names = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return [];
+  }
+  const algo = algoOf(repo);
+  const found = [];
+  for (const name of names) {
+    const dir = path.join(root, name);
+    let info = {};
+    try {
+      info = JSON.parse(fs.readFileSync(path.join(dir, 'op.json'), 'utf8'));
+    } catch {
+      /* killed before op.json was written: nothing was moved yet */
+    }
+    if (ACTIVE.has(name)) continue;
+    if (info.pid && info.pid !== process.pid && stillRunning(info.pid, info.start)) continue;
+    const slots = [];
+    let subs = [];
+    try {
+      subs = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const sub of subs) if (/^files(\.\d+)?$/.test(sub)) listTrash(path.join(dir, sub), '', slots);
+    try {
+      const parts = fs.readFileSync(path.join(dir, 'aside'), 'utf8').split('\0');
+      for (let i = 0; i + 1 < parts.length; i += 2) if (lstat(parts[i + 1])) slots.push({ rel: parts[i], file: parts[i + 1] });
+    } catch {
+      /* none parked beside the originals */
+    }
+    let saved = new Map();
+    try {
+      if (info.savedTree) saved = treeEntries(repo, info.savedTree);
+    } catch {
+      /* keep everything */
+    }
+    const kept = slots.filter((s) => {
+      if (!sameAs(s.file, saved.get(s.rel), algo)) return true;
+      fs.rmSync(s.file, { force: true });
+      return false;
+    });
+    const checkpoints = kept.length
+      ? saveRescued(repo, info.savedTree, kept, { note: `files left by an interrupted undo/redo/restore (${name})` })
+      : [];
+    fs.rmSync(dir, { recursive: true, force: true });
+    found.push({ id: name, kept: kept.map((s) => s.rel), checkpoints });
+  }
+  try {
+    fs.rmdirSync(root);
+  } catch {
+    /* not empty */
+  }
+  return found;
 }

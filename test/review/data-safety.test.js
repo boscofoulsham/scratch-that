@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { makeRepo, write, read, exists, g, tree, userGitState } from '../helpers.js';
 import { openRepo, listCheckpoints, snapshotTree } from '../../src/repo.js';
 import { cmdUndo } from '../../src/commands.js';
@@ -164,23 +163,23 @@ test('review: interrupted undo (killed after deletions, before writes) can be re
     write(dir, 'keep.txt', 'v2\n');
   });
   const before = tree(dir);
-  // Simulate a crash in the write step: a git shim on PATH that fails checkout-index.
-  const shimDir = fs.mkdtempSync(path.join(dir, '..', 'shim-'));
-  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-  fs.writeFileSync(
-    path.join(shimDir, 'git'),
-    `#!/bin/sh\ncase "$*" in *checkout-index*) echo simulated crash >&2; exit 137;; esac\nexec "${realGit}" "$@"\n`,
-  );
-  fs.chmodSync(path.join(shimDir, 'git'), 0o755);
-  const oldPath = process.env.PATH;
-  process.env.PATH = `${shimDir}${path.delimiter}${oldPath}`;
+  // Simulate a failure in the write step: every hard link into the work tree
+  // fails with an I/O error. (Updated by the builder in round 4: undo no
+  // longer runs git checkout-index, it links staged files into place.)
+  const realLink = fs.linkSync;
+  fs.linkSync = function (src, dest) {
+    if (String(dest).startsWith(dir) && !String(dest).includes(`${path.sep}.git${path.sep}`)) {
+      throw Object.assign(new Error('EIO: simulated crash'), { code: 'EIO' });
+    }
+    return realLink.call(this, src, dest);
+  };
   let threw = false;
   try {
     await quiet(() => cmdUndo({ cwd: dir, n: 1, yes: true }));
   } catch {
     threw = true;
   } finally {
-    process.env.PATH = oldPath;
+    fs.linkSync = realLink;
   }
   assert.ok(threw, 'expected the undo to fail half way');
   assert.equal(exists(dir, 'added.txt'), false, 'deletions ran before the failing write');

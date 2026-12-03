@@ -5,6 +5,12 @@ import { git, gitRaw, RAW_CONFIG, RAW_ENV } from './git.js';
 
 export const REF_ROOT = 'refs/agent-ctrlz';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321';
+
+/** The empty tree's id in this repo's object format (sha1 or sha256). */
+export function emptyTree(repo) {
+  return repo.objectFormat === 'sha256' ? EMPTY_TREE_SHA256 : EMPTY_TREE;
+}
 
 export class NotARepoError extends Error {}
 
@@ -14,7 +20,10 @@ export class NotARepoError extends Error {}
  * (for example "dubious ownership") are thrown with git's own message.
  */
 export function findRepo(dir) {
-  const r = gitRaw(['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'], { cwd: dir });
+  const r = gitRaw(
+    ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir', '--show-object-format'],
+    { cwd: dir },
+  );
   if (r.status !== 0) {
     if (/not a git repository|must be run in a work tree|this operation must be run in a work tree/i.test(r.stderr)) {
       return null;
@@ -22,7 +31,7 @@ export function findRepo(dir) {
     if (!fs.existsSync(dir)) return null;
     throw new Error(r.stderr.trim() || `git rev-parse failed in ${dir}`);
   }
-  const [top, gitDir, commonRaw] = r.stdout.trim().split('\n');
+  const [top, gitDir, commonRaw, format] = r.stdout.trim().split('\n');
   if (!top || !gitDir) return null;
   const commonDir = path.resolve(dir, commonRaw);
   // Linked worktrees share refs with the main repo, so each gets its own
@@ -44,6 +53,8 @@ export function findRepo(dir) {
     top,
     gitDir,
     commonDir,
+    // git before 2.25 echoes the unknown option back: those are sha1 repos.
+    objectFormat: format === 'sha256' ? 'sha256' : 'sha1',
     key,
     refPrefix: `${REF_ROOT}/${key}/`,
     stateDir,
@@ -337,6 +348,7 @@ export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
   const commit = git(['commit-tree', '--no-gpg-sign', tree], {
     cwd: repo.top,
     input: message,
+    shielded: true,
   }).trim();
 
   // Allocate the next sequence number. update-ref with an empty old value
@@ -344,7 +356,7 @@ export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
   let seq = nextSeq(repo);
   for (let i = 0; i < 50; i++, seq++) {
     const ref = `${repo.refPrefix}${String(seq).padStart(8, '0')}`;
-    const ok = git(['update-ref', ref, commit, ''], { cwd: repo.top, allowFail: true });
+    const ok = git(['update-ref', ref, commit, ''], { cwd: repo.top, allowFail: true, shielded: true });
     if (ok !== null) return { seq, ref, commit, tree, ...record };
   }
   throw new Error('could not allocate a checkpoint ref');

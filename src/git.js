@@ -57,16 +57,20 @@ export function gitRaw(args, opts = {}) {
 }
 
 /**
- * Run git and return stdout as a string.
- * opts: cwd, env (merged), input, allowFail (return null instead of throwing)
+ * Run git and return stdout as a string (a Buffer with encoding: 'buffer').
+ * opts: cwd, env (merged), input, allowFail (return null instead of throwing),
+ * shielded, encoding, maxBuffer, stdio
  */
 export function git(args, opts = {}) {
   const result = spawnSync('git', args, {
     cwd: opts.cwd,
     env: baseEnv(opts.env),
-    input: opts.input,
-    encoding: 'utf8',
-    maxBuffer: 1024 * 1024 * 512,
+    // spawnSync encodes a string input with `encoding`, which 'buffer' is not.
+    input: typeof opts.input === 'string' && opts.encoding === 'buffer' ? Buffer.from(opts.input) : opts.input,
+    // encoding 'buffer' returns raw bytes (file contents).
+    encoding: opts.encoding || 'utf8',
+    maxBuffer: opts.maxBuffer || 1024 * 1024 * 512,
+    stdio: opts.stdio,
     // shielded: run git in its own process group so a Ctrl+C in the terminal
     // can't kill it half way through writing files (we finish, then exit).
     detached: !!opts.shielded && process.platform !== 'win32',

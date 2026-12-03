@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { gitInherit } from './git.js';
+import { procStart, stillRunning } from './proc.js';
 import {
   openRepo,
   snapshot,
@@ -11,12 +13,21 @@ import {
   loadState,
   saveState,
 } from './repo.js';
-import { diffTrees, applyTree, actionable, plan, treeDirs, verifyRecoverable } from './restore.js';
+import {
+  diffTrees,
+  applyTree,
+  actionable,
+  plan,
+  treeDirs,
+  verifyRecoverable,
+  recoverInterrupted,
+} from './restore.js';
 import { buildTurns, turnsBackOf } from './turns.js';
 import { out, err, c, ago, oneLine, table, describeChanges, confirm } from './ui.js';
 
 function load(cwd) {
   const repo = openRepo(cwd);
+  recoverIfNeeded(repo);
   const checkpoints = listCheckpoints(repo);
   const currentTree = snapshotTree(repo);
   const turns = buildTurns(checkpoints, currentTree);
@@ -116,21 +127,14 @@ export function cmdDiff({ cwd, n = 1, stat = false }) {
 // ---------------------------------------------------------------- shared apply
 
 const LOCK_STALE_MS = 10 * 60 * 1000;
+let lockHeld = false;
+const myLocks = new Set(); // ids of the locks this process has written
 
-/** Start time of a process (Linux only), to tell a reused PID from the original. */
-function procStart(pid) {
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
-  } catch {
-    return null;
-  }
-}
-
-function lockIsStale(file) {
+/** Is the lock whose file text is `text` left over from a process that is gone? */
+function lockIsStale(text, file) {
   let info;
   try {
-    info = JSON.parse(fs.readFileSync(file, 'utf8'));
+    info = JSON.parse(text);
   } catch {
     // Unreadable or old format: judge by age only.
     try {
@@ -139,37 +143,102 @@ function lockIsStale(file) {
       return true;
     }
   }
-  try {
-    process.kill(info.pid, 0);
-  } catch (e) {
-    if (e.code === 'ESRCH') return true; // the holder is gone (Ctrl+C, crash, kill -9)
-  }
-  const start = procStart(info.pid);
-  if (start && info.start && start !== info.start) return true; // PID reused
+  // One of this process's own locks that it no longer holds (its release failed).
+  if (info.pid === process.pid && myLocks.has(info.id) && !lockHeld) return true;
+  if (!stillRunning(info.pid, info.start)) return true; // Ctrl+C, crash, kill -9, or PID reused
   return Date.now() - (info.time || 0) > LOCK_STALE_MS;
 }
 
-/** One undo/redo/restore at a time per work tree. */
+/** One undo/redo/restore at a time per work tree. Returns a release function. */
 function acquireLock(repo) {
   fs.mkdirSync(repo.stateDir, { recursive: true });
   const file = path.join(repo.stateDir, 'apply.lock');
-  const me = JSON.stringify({ pid: process.pid, start: procStart(process.pid), time: Date.now() });
-  for (let i = 0; i < 3; i++) {
+  const id = crypto.randomBytes(6).toString('hex');
+  myLocks.add(id);
+  const me = JSON.stringify({ pid: process.pid, start: procStart(process.pid), time: Date.now(), id });
+  const release = () => {
+    lockHeld = false;
+    try {
+      if (fs.readFileSync(file, 'utf8') === me) fs.rmSync(file, { force: true });
+    } catch {
+      /* already gone */
+    }
+  };
+  for (let i = 0; i < 5; i++) {
     try {
       fs.writeFileSync(file, me, { flag: 'wx' });
-      return () => fs.rmSync(file, { force: true });
+      lockHeld = true;
+      return release;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      if (!lockIsStale(file)) {
-        throw new Error(
-          `another agent-ctrlz undo/redo/restore is running in this work tree.\n` +
-            `If you're sure none is running, delete ${file} and try again.`,
-        );
-      }
-      fs.rmSync(file, { force: true });
     }
+    let seen;
+    try {
+      seen = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue; // released meanwhile: try again
+    }
+    if (!lockIsStale(seen, file)) {
+      throw new Error(
+        `another agent-ctrlz undo/redo/restore is running in this work tree.\n` +
+          `If you're sure none is running, delete ${file} and try again.`,
+      );
+    }
+    // Take a stale lock over by moving it aside under a unique name: only one
+    // process can move a given file. If what was moved is not the stale lock
+    // read above, another process took over first: put its lock back.
+    const aside = `${file}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.renameSync(file, aside);
+    } catch {
+      continue;
+    }
+    let moved = null;
+    try {
+      moved = fs.readFileSync(aside, 'utf8');
+    } catch {
+      /* treat as not ours */
+    }
+    if (moved !== seen) {
+      try {
+        fs.linkSync(aside, file); // never replaces a lock taken meanwhile
+      } catch {
+        /* someone holds it now */
+      }
+    }
+    fs.rmSync(aside, { force: true });
   }
   throw new Error('could not take the agent-ctrlz lock');
+}
+
+/** Tell the user about files saved from an undo/redo/restore that was killed part way. */
+function reportRecovered(found) {
+  for (const f of found) {
+    if (!f.checkpoints.length) continue;
+    const ids = f.checkpoints.map((cp) => cp.seq).join(', ');
+    err(
+      c.yellow(
+        `An earlier undo/redo/restore was stopped part way. ${f.kept.length} file(s) it had moved aside ` +
+          `(e.g. ${f.kept[0]}) are saved as checkpoint ${ids}; \`npx agent-ctrlz restore ${f.checkpoints[0].seq}\` brings them back.`,
+      ),
+    );
+  }
+}
+
+/** If an earlier run was killed mid-apply, save what it left in the trash. */
+function recoverIfNeeded(repo) {
+  if (!fs.existsSync(path.join(repo.stateDir, 'trash'))) return;
+  let release;
+  try {
+    release = acquireLock(repo);
+  } catch {
+    return; // another undo/redo/restore is running; it recovers instead
+  }
+  try {
+    reportRecovered(recoverInterrupted(repo));
+  } finally {
+    release();
+  }
 }
 
 /** Plan from the current files, saving ignored files the plan would touch. */
@@ -260,6 +329,7 @@ async function applyPlan(ctx, opts) {
   installSignalExit();
   const release = acquireLock(repo);
   try {
+    reportRecovered(recoverInterrupted(repo));
     return applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage });
   } finally {
     release();
@@ -278,6 +348,9 @@ function installSignalExit() {
   }
 }
 
+const WAITING =
+  '\nFiles changed while waiting, so the plan above is out of date. Nothing changed; run the command again.';
+
 function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage }) {
   // Re-check after the prompt: anything written while it was open must be in
   // the safety checkpoint, and the plan must still be the one shown.
@@ -285,7 +358,7 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
   const now = plan(repo, snap.tree, targetTree, { force, skipped: snap.skipped });
   const newForce = now.forcePaths.filter((f) => !pl.usedForcePaths.includes(f));
   if (now.blocked.length || !samePlan(now, pl) || snap.tree !== pl.snap.tree || newForce.length) {
-    err(c.yellow('\nFiles changed while waiting, so the plan above is out of date. Nothing changed; run the command again.'));
+    err(c.yellow(WAITING));
     return 1;
   }
 
@@ -297,22 +370,49 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
   state.lastApplied = { tree: targetTree, time: new Date().toISOString() };
   saveState(repo, state);
 
-  // Last gate: every existing file about to be written over or deleted must
-  // have exactly its current bytes in the checkpoint just saved.
+  // Every existing file about to be replaced or deleted must have exactly its
+  // current bytes in the checkpoint just saved. (The apply step checks each
+  // file again as it moves it, so this is not the only line of defence, but
+  // stopping here, before anything changes, is the clearer outcome.)
   const problems = verifyRecoverable(repo, snap.tree, now);
-  if (problems.length) {
+  if (problems.length && !force) {
     saveState(repo, before);
-    err(c.red('\nRefusing: these files are not saved exactly as they are now, so changing them could lose work:'));
+    err(c.red('\nRefusing: these files are not saved exactly as they are on disk:'));
     for (const pr of problems.slice(0, 20)) err(`  ${pr}`);
-    err('Nothing changed. Run the command again (if a file keeps changing, stop whatever is writing it).');
+    if (problems.length > 20) err(`  … and ${problems.length - 20} more`);
+    // Still changing, or stored differently from the bytes on disk?
+    const again = snapshot(repo, { forcePaths: pl.usedForcePaths });
+    if (again.tree !== snap.tree) {
+      err('Nothing changed. Files are still changing: stop whatever is writing them, then run the command again.');
+    } else {
+      err(
+        'Nothing changed. These files are not changing, so git stored them differently from the bytes\n' +
+          'on disk (for example because of a rule in .git/info/attributes, or a clean filter).\n' +
+          'Re-run with --force to go ahead anyway: each such file is moved aside and saved as its own\n' +
+          'checkpoint before it is replaced, never overwritten.',
+      );
+    }
     return 1;
   }
 
   const keepDirs = new Set([...(target.emptyDirs || []), ...treeDirs(repo, targetTree)]);
+  let result;
   try {
-    applyTree(repo, snap.tree, targetTree, { changes: now.changes, keep: now.keep, keepDirs });
+    result = applyTree(repo, snap.tree, targetTree, {
+      changes: now.changes,
+      keep: now.keep,
+      keepDirs,
+      meta: { note: `files that changed while ${saveKind} ran (safety checkpoint ${saved.seq})` },
+    });
   } catch (e) {
+    if (!e.touched) {
+      saveState(repo, before);
+      err(c.red(`\nCould not apply: ${e.message}`));
+      err('Nothing changed.');
+      return 1;
+    }
     err(c.red(`\nStopped part way: ${e.message}`));
+    if (e.result) rescuedNote(e.result);
     err(`Your files from before were saved as a checkpoint (id ${saved.seq}). Run \`npx agent-ctrlz redo\` (or \`npx agent-ctrlz restore ${saved.seq}\`) to put them back.`);
     throw e;
   }
@@ -325,13 +425,35 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
   const left = actionable(diffTrees(repo, after.tree, targetTree)).filter(
     (ch) => !(ch.status === 'D' && now.keep.has(ch.path)) && !excluded.has(ch.path),
   );
+  if (result.skipped.length) {
+    err(c.yellow(`\n${result.skipped.length} path(s) were left as they are:`));
+    for (const s of result.skipped.slice(0, 20)) err(c.yellow(`  ${s.path}  (${s.reason})`));
+  }
   if (left.length) {
     err(c.yellow(`\nWarning: ${left.length} path(s) could not be restored exactly:`));
     for (const line of describeChanges(left)) err(line);
   }
-  out(`\nEvery file this changed was saved first, as checkpoint ${saved.seq}; \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+  rescuedNote(result);
+  if (result.checkpoints.length) {
+    out(`\nThe files as they were before this ran are saved as checkpoint ${saved.seq}; \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+  } else {
+    out(`\nEvery file this changed was saved first, as checkpoint ${saved.seq}; \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+  }
   if (doneMessage) out(doneMessage);
-  return 0;
+  return result.skipped.length ? 1 : 0;
+}
+
+/** Explain files that changed while the apply ran and were moved aside, not overwritten. */
+function rescuedNote(result) {
+  if (!result.checkpoints.length) return;
+  const ids = result.checkpoints.map((cp) => cp.seq);
+  err(
+    c.yellow(
+      `\n${result.rescued.length} file(s) changed while this ran (${result.rescued.slice(0, 3).join(', ')}` +
+        `${result.rescued.length > 3 ? ', …' : ''}). They were moved aside, not overwritten, and saved as checkpoint ${ids.join(', ')}:\n` +
+        `\`npx agent-ctrlz restore ${ids[0]}\` brings them back (with the other files as they were before this ran).`,
+    ),
+  );
 }
 
 function checkpointBySeq(ctx, seq) {
