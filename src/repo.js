@@ -573,10 +573,23 @@ export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
     // Taken by another process: try the next number. Anything else (a full
     // disk, permissions) is reported as it is.
     if (gitRaw(['rev-parse', '-q', '--verify', ref], { cwd: repo.top }).status !== 0) {
-      throw new Error(`could not save a checkpoint: ${last || 'git update-ref failed'}`);
+      throw new Error(`could not save a checkpoint: ${last || 'git update-ref failed'}${diskFullHint(repo)}`);
     }
   }
   throw new Error(`could not allocate a checkpoint ref${last ? ` (${last})` : ''}`);
+}
+
+/** ' (no space left ...)' when the disk holding .git is (nearly) out of space or inodes, else ''. */
+function diskFullHint(repo) {
+  try {
+    const st = fs.statfsSync(repo.gitDir);
+    if (st.bavail * st.bsize < 1024 * 1024 || (st.files > 0 && st.ffree < 100)) {
+      return ' (no space left: the disk that holds .git is full or out of inodes)';
+    }
+  } catch {
+    /* unknown */
+  }
+  return '';
 }
 
 function nextSeq(repo) {
