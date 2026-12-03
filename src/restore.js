@@ -833,7 +833,7 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
       else now.push(r);
       seen.add(r.rel);
     }
-    const idx = path.join(repo.stateDir, `index.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
+    const idx = path.join(repo.stateDir, `rescue-index.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
     try {
       const env = { GIT_INDEX_FILE: idx };
       git(['read-tree', base], { cwd: repo.top, env, shielded: true });

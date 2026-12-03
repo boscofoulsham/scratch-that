@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 
 export class GitError extends Error {
@@ -25,18 +26,37 @@ function baseEnv(extra) {
   return { ...env, ...extra };
 }
 
-// Settings for every command that hashes or writes working-tree files, so a
-// snapshot stores the exact bytes on disk and undo writes them back unchanged:
-// no CRLF conversion, no clean/smudge filters (in-tree .gitattributes are
-// ignored via GIT_ATTR_SOURCE, git 2.40+), no fsmonitor or split index that
-// could leave files in .git or trust stale data.
+// Settings for every command that hashes working-tree files, so a snapshot
+// stores the exact bytes on disk: no CRLF conversion, no clean filters from
+// the global attributes file (core.attributesFile, default
+// ~/.config/git/attributes), no fsmonitor or split index that could leave
+// files in .git or trust stale data. In-tree .gitattributes and the system
+// attributes file are switched off through the environment (rawEnv in
+// repo.js). See https://git-scm.com/docs/gitattributes for where git reads
+// attributes from.
 export const RAW_CONFIG = [
   '-c', 'core.autocrlf=false',
   '-c', 'core.safecrlf=false',
   '-c', 'core.fsmonitor=false',
   '-c', 'core.splitIndex=false',
+  '-c', `core.attributesFile=${os.devNull}`,
 ];
-export const RAW_ENV = { GIT_ATTR_SOURCE: '4b825dc642cb6eb9a060e54bf8d69288fbee4904' };
+
+let versionCache = null;
+/** git's version as [major, minor], or [0, 0] if unknown. */
+export function gitVersion() {
+  if (!versionCache) {
+    const r = spawnSync('git', ['--version'], { encoding: 'utf8' });
+    const m = /(\d+)\.(\d+)/.exec(r.stdout || '');
+    versionCache = m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  }
+  return versionCache;
+}
+
+export const gitAtLeast = (major, minor) => {
+  const [a, b] = gitVersion();
+  return a > major || (a === major && b >= minor);
+};
 
 /** Run git and return { status, stdout, stderr } without throwing on failure. */
 export function gitRaw(args, opts = {}) {

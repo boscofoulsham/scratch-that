@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { git, gitRaw, RAW_CONFIG, RAW_ENV } from './git.js';
+import { git, gitRaw, gitAtLeast, RAW_CONFIG } from './git.js';
 
 export const REF_ROOT = 'refs/agent-ctrlz';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -10,6 +10,70 @@ const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939d
 /** The empty tree's id in this repo's object format (sha1 or sha256). */
 export function emptyTree(repo) {
   return repo.objectFormat === 'sha256' ? EMPTY_TREE_SHA256 : EMPTY_TREE;
+}
+
+/**
+ * Environment for commands that hash working-tree files: read attributes
+ * from the empty tree instead of the in-tree .gitattributes files
+ * (GIT_ATTR_SOURCE, git 2.41+; see https://git-scm.com/docs/git), and skip
+ * the system-wide $(prefix)/etc/gitattributes (GIT_ATTR_NOSYSTEM).
+ */
+export function rawEnv(repo) {
+  return { GIT_ATTR_SOURCE: emptyTree(repo), GIT_ATTR_NOSYSTEM: '1' };
+}
+
+const ATTRS = ['text', 'eol', 'crlf', 'filter', 'ident', 'working-tree-encoding'];
+
+/** Does this attributes file hold any rule (not just blank lines and comments)? */
+function hasRules(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').split('\n').some((l) => l.trim() && !l.trim().startsWith('#'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Attribute rules git still applies when hashing files, which the settings
+ * above can't switch off: $GIT_DIR/info/attributes always, and in-tree
+ * .gitattributes on git before 2.41. When there are any, every file they
+ * convert (line endings, filters, ident, encoding) is stored again with its
+ * raw bytes. `run` runs git with the snapshot's index.
+ */
+function storeRawWhereAttributesApply(repo, run) {
+  const listed = run(['ls-files', '-s', '-z']);
+  if (listed.status !== 0) throw new Error(`git ls-files failed: ${listed.stderr.trim()}`);
+  const entries = new Map();
+  for (const rec of listed.stdout.split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    const [mode, sha] = rec.slice(0, tab).split(' ');
+    entries.set(rec.slice(tab + 1), { mode, sha });
+  }
+  const inTree = !gitAtLeast(2, 41) && [...entries.keys()].some((p) => path.posix.basename(p) === '.gitattributes');
+  if (!inTree && !hasRules(path.join(repo.commonDir, 'info', 'attributes'))) return;
+  const files = [...entries].filter(([p, e]) => (e.mode === '100644' || e.mode === '100755') && !p.includes('\n'));
+  if (!files.length) return;
+  const attrs = run(['check-attr', '-z', '--stdin', ...ATTRS], { input: `${files.map(([p]) => p).join('\0')}\0` });
+  if (attrs.status !== 0) throw new Error(`git check-attr failed: ${attrs.stderr.trim()}`);
+  const touched = new Set();
+  const parts = attrs.stdout.split('\0');
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    if (parts[i + 2] !== 'unspecified' && parts[i + 2] !== 'unset') touched.add(parts[i]);
+  }
+  if (!touched.size) return;
+  const list = [...touched];
+  const hashed = run(['hash-object', '-w', '--no-filters', '--stdin-paths'], { input: `${list.join('\n')}\n` });
+  if (hashed.status !== 0) throw new Error(`git hash-object failed: ${hashed.stderr.trim()}`);
+  const ids = hashed.stdout.trim().split('\n');
+  let input = '';
+  list.forEach((p, i) => {
+    const e = entries.get(p);
+    if (ids[i] && ids[i] !== e.sha) input += `${e.mode} ${ids[i]}\t${p}\0`;
+  });
+  if (!input) return;
+  const u = run(['update-index', '-z', '--index-info'], { input });
+  if (u.status !== 0) throw new Error(`git update-index failed: ${u.stderr.trim()}`);
 }
 
 export class NotARepoError extends Error {}
@@ -101,7 +165,7 @@ function sweepTemp(repo) {
     return;
   }
   for (const n of names) {
-    const m = /^(?:index|restore)\.(\d+)\.[0-9a-f]+(?:\.lock)?$/.exec(n);
+    const m = /^(?:index|restore|rescue-index)\.(\d+)\.[0-9a-f]+(?:\.lock)?$/.exec(n);
     if (!m) continue;
     const pid = Number(m[1]);
     if (pid === process.pid) continue;
@@ -186,7 +250,7 @@ function isFileOrLink(abs) {
 export function snapshot(repo, { forcePaths = [] } = {}) {
   sweepTemp(repo);
   const tmp = tmpIndexPath(repo);
-  const env = { GIT_INDEX_FILE: tmp, ...RAW_ENV };
+  const env = { GIT_INDEX_FILE: tmp, ...rawEnv(repo) };
   const run = (args, opts = {}) => gitRaw([...RAW_CONFIG, ...args], { cwd: repo.top, env, ...opts });
   const skipped = [];
   try {
@@ -255,6 +319,8 @@ export function snapshot(repo, { forcePaths = [] } = {}) {
       const r = addWithSkips(['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], `${extra.join('\0')}\0`);
       if (r.status !== 0) throw new Error(`could not snapshot ignored paths: ${r.stderr.trim()}`);
     }
+
+    storeRawWhereAttributesApply(repo, run);
 
     const w = run(['write-tree']);
     if (w.status !== 0) throw new Error(`git write-tree failed: ${w.stderr.trim()}`);

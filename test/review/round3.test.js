@@ -525,7 +525,7 @@ test('R3: plain undo/redo over every kind of file never refuses and is byte-exac
   }
 });
 
-test('R3-L1: a sha256 repository can be snapshotted, undone and redone', { ...T, todo: 'R3-L1: GIT_ATTR_SOURCE is the sha1 empty tree, which a sha256 repo rejects' }, async () => {
+test('R3-L1: a sha256 repository can be snapshotted, undone and redone', T, async () => {
   const dir = tmpDir();
   const r0 = spawnSync('git', ['init', '-q', '--object-format=sha256', dir]);
   if (r0.status !== 0) return; // git too old for sha256

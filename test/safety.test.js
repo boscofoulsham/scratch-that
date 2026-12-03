@@ -463,3 +463,58 @@ test('Ctrl+C from the terminal (whole process group) during apply: the step fini
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(tree(dir), after);
 });
+
+test('rules in .git/info/attributes do not change the bytes a snapshot stores', T, async () => {
+  const dir = makeRepo();
+  fs.writeFileSync(path.join(dir, '.git', 'info', 'attributes'), '*.txt text eol=lf\n*.dat filter=nope\n');
+  write(dir, 'win.txt', 'line1\r\nline2\r\n');
+  write(dir, 'blob.dat', 'a\r\nb\r\n');
+  const bytes = fs.readFileSync(path.join(dir, 'win.txt'));
+  turn(dir, 'edit both', () => {
+    write(dir, 'win.txt', 'agent\r\n');
+    write(dir, 'blob.dat', 'agent\r\n');
+  });
+  const cp = listCheckpoints(openRepo(dir)).find((c) => c.kind === 'turn-start');
+  assert.equal(execFileSync('git', ['cat-file', 'blob', `${cp.tree}:win.txt`], { cwd: dir, encoding: 'utf8' }), 'line1\r\nline2\r\n');
+  const r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+  assert.equal(r.code, 0, r.output);
+  assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(bytes));
+  assert.equal(read(dir, 'blob.dat'), 'a\r\nb\r\n');
+  const r2 = await quiet(() => cmdRedo({ cwd: dir, yes: true }));
+  assert.equal(r2.code, 0, r2.output);
+  assert.equal(read(dir, 'win.txt'), 'agent\r\n');
+});
+
+test('a file stored differently from its bytes on disk: refused with the reason, and --force moves it aside instead of losing it', { ...T, skip: process.platform === 'win32' }, async () => {
+  const dir = makeRepo();
+  write(dir, 'notes.txt', 'v1\n');
+  turn(dir, 'edit notes', () => write(dir, 'notes.txt', 'agent\n'));
+  write(dir, 'notes.txt', 'USER WORK\n');
+  const stale = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: 'agent\n', encoding: 'utf8' }).trim();
+  // Every snapshot stores notes.txt as the stale blob (like a clean filter would).
+  const shim = tmpDir();
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(
+    path.join(shim, 'git'),
+    `#!/bin/sh\ncase "$*" in *write-tree*) case "$GIT_INDEX_FILE" in */index.*) "${realGit}" update-index --cacheinfo 100644,${stale},notes.txt;; esac;; esac\nexec "${realGit}" "$@"\n`,
+  );
+  fs.chmodSync(path.join(shim, 'git'), 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shim}${path.delimiter}${oldPath}`;
+  let r;
+  let forced;
+  try {
+    r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+    forced = await quiet(() => cmdUndo({ cwd: dir, yes: true, force: true }));
+  } finally {
+    process.env.PATH = oldPath;
+  }
+  assert.equal(r.code, 1, r.output);
+  assert.match(r.output, /notes\.txt \(changed after it was saved\)/);
+  assert.match(r.output, /These files are not changing, so git stored them differently/);
+  assert.match(r.output, /Re-run with --force/);
+  assert.equal(forced.code, 0, forced.output);
+  assert.equal(read(dir, 'notes.txt'), 'v1\n');
+  assert.match(forced.output, /moved aside, not overwritten, and saved as checkpoint \d+/);
+  assert.ok(inSomeCheckpoint(dir, 'notes.txt', 'USER WORK\n'), 'USER WORK was lost');
+});
