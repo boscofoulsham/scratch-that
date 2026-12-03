@@ -187,7 +187,12 @@ export function plan(repo, fromTree, toTree, { force = false, skipped = [] } = {
     // A real directory where the target has a file. Everything inside must
     // be something the plan deletes anyway; otherwise refuse.
     const inside = [];
-    walk(repo.top, p, inside);
+    try {
+      walk(repo.top, p, inside);
+    } catch (e) {
+      blocked.push({ path: p, reason: `is a folder that can't be read (${e.code || e.message}), so it can't be replaced`, forceable: false });
+      continue;
+    }
     const nestedRepo = inside.find((e) => e.nestedRepo);
     if (nestedRepo) {
       blocked.push({
@@ -220,7 +225,50 @@ export function plan(repo, fromTree, toTree, { force = false, skipped = [] } = {
     }
     forcePaths.push(...leftovers);
   }
+  blocked.push(...unwritable(repo, changes, keep, deleteSet));
   return { changes, keep, nested, excluded, forcePaths: [...new Set(forcePaths)], blocked };
+}
+
+/**
+ * Folders the plan has to change something in that this user can't write
+ * to (or enter). Refusing up front beats stopping half way through.
+ */
+function unwritable(repo, changes, keep, deleteSet) {
+  const checked = new Map();
+  const bad = [];
+  const canWrite = (rel) => {
+    if (!checked.has(rel)) {
+      let ok = true;
+      try {
+        fs.accessSync(path.join(repo.top, rel), fs.constants.W_OK | fs.constants.X_OK);
+      } catch {
+        ok = false;
+      }
+      checked.set(rel, ok);
+      if (!ok) bad.push({ path: rel || '.', reason: "is a folder you can't write to, so files in it can't be changed", forceable: false });
+    }
+    return checked.get(rel);
+  };
+  const touched = [
+    ...changes.filter((c) => !(c.status === 'D' && keep.has(c.path))).map((c) => c.path),
+    ...deleteSet,
+  ];
+  for (const p of new Set(touched)) {
+    // The nearest folder that exists above the path: files are removed from
+    // it, or new files and folders made in it.
+    let dir = path.posix.dirname(p);
+    for (;;) {
+      const rel = dir === '.' ? '' : dir;
+      const st = lstat(path.join(repo.top, rel));
+      if (st && st.isDirectory()) {
+        canWrite(rel);
+        break;
+      }
+      if (!rel) break;
+      dir = path.posix.dirname(dir);
+    }
+  }
+  return bad;
 }
 
 const algoOf = (repo) => (repo.objectFormat === 'sha256' ? 'sha256' : 'sha1');

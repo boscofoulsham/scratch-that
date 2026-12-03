@@ -518,3 +518,64 @@ test('a file stored differently from its bytes on disk: refused with the reason,
   assert.match(forced.output, /moved aside, not overwritten, and saved as checkpoint \d+/);
   assert.ok(inSomeCheckpoint(dir, 'notes.txt', 'USER WORK\n'), 'USER WORK was lost');
 });
+
+test('a file only ignored now, saved by a tool while the question is open, stops the apply (the plan changed)', T, async () => {
+  const dir = makeRepo();
+  write(dir, 'res.log', 'tracked log\n');
+  g(dir, 'add', '-f', 'res.log');
+  g(dir, 'commit', '-qm', 'log');
+  turn(dir, 'delete the log', () => fs.rmSync(path.join(dir, 'res.log')));
+  g(dir, 'rm', '-q', '--cached', 'res.log'); // ignored and untracked from now on
+  // Undo plans to create res.log. While the question is open a tool writes
+  // it: it is ignored, so the snapshot is the same, but undo would now
+  // overwrite a file that is in no checkpoint.
+  let fired = false;
+  const w = process.stdout.write;
+  const r = await quiet(async () => {
+    const q = process.stdout.write;
+    process.stdout.write = (s) => {
+      if (!fired && /will change/.test(String(s))) {
+        fired = true;
+        write(dir, 'res.log', 'USER LOG\n');
+      }
+      return q(s);
+    };
+    try {
+      return await cmdUndo({ cwd: dir, yes: true });
+    } finally {
+      process.stdout.write = q;
+    }
+  });
+  process.stdout.write = w;
+  assert.ok(fired);
+  assert.equal(r.code, 1, r.output);
+  assert.match(r.output, /Files changed while waiting/);
+  assert.equal(read(dir, 'res.log'), 'USER LOG\n');
+});
+
+const nonRoot = process.platform !== 'win32' && process.getuid?.() !== 0;
+
+test('folders that cannot be written or read are refused up front, before anything changes', { ...T, skip: !nonRoot }, async () => {
+  const dir = makeRepo();
+  write(dir, 'data/a.txt', 'v1\n');
+  write(dir, 'thing', 'a file\n');
+  turn(dir, 'edit', () => {
+    write(dir, 'data/a.txt', 'agent\n');
+    write(dir, 'top.txt', 'new\n');
+    fs.rmSync(path.join(dir, 'thing'));
+    write(dir, 'thing/inner.txt', 'now a folder\n');
+  });
+  for (const [folder, mode] of [['data', 0o500], ['thing', 0o000]]) {
+    fs.chmodSync(path.join(dir, folder), mode);
+    let r;
+    try {
+      r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+    } finally {
+      fs.chmodSync(path.join(dir, folder), 0o755);
+    }
+    assert.equal(r.code, 1, r.output);
+    assert.match(r.output, new RegExp(`${folder} is a folder you can't write to|${folder} is a folder that can't be read`));
+    assert.equal(read(dir, 'top.txt'), 'new\n', 'something changed before the refusal');
+    assert.equal(read(dir, 'data/a.txt'), 'agent\n');
+  }
+});

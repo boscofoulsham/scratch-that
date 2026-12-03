@@ -10,8 +10,23 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const CLI = path.join(ROOT, 'bin', 'agent-ctrlz.js');
 export const FIXTURES = path.join(ROOT, 'test', 'fixtures');
 
-export function tmpDir(prefix = 'agent-ctrlz-test-') {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+// Every temp folder a test file makes lives under one root per process,
+// removed when the process exits (made writable first, since some tests
+// leave folders at mode 000).
+let tmpRoot = null;
+function root() {
+  if (!tmpRoot) {
+    tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-ctrlz-test-')));
+    process.on('exit', () => {
+      if (process.platform !== 'win32') spawnSync('chmod', ['-R', 'u+rwx', tmpRoot]);
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+  }
+  return tmpRoot;
+}
+
+export function tmpDir(prefix = 'd-') {
+  return fs.mkdtempSync(path.join(root(), prefix));
 }
 
 export function g(cwd, ...args) {

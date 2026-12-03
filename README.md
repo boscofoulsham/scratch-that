@@ -68,7 +68,7 @@ No hooks for your agent? Run `npx agent-ctrlz watch` in a second terminal. It sa
 
 `undo`, `redo`, `restore` and `prune` ask before changing anything. `--yes` skips the question and `--dry-run` only shows the plan. With no terminal attached and no `--yes`, they print the plan and change nothing. If files change while the question is on screen, nothing is applied and you're asked to run it again.
 
-`undo`, `redo` and `restore` refuse to replace a folder with a file when that folder holds files that are in no checkpoint (ignored files) or a nested git repo. `--force` lets them go ahead for ignored files, after saving them in the safety checkpoint. Nested repos are never touched: files inside any folder that has its own `.git`, and files git couldn't read, are left as they are and listed as "Not touching" in the plan.
+`undo`, `redo` and `restore` refuse to replace a folder with a file when that folder holds files that are in no checkpoint (ignored files) or a nested git repo. `--force` lets them go ahead for ignored files, after saving them in the safety checkpoint. Nested repos are never touched: files inside any folder that has its own `.git`, and files git couldn't read, are left as they are and listed as "Not touching" in the plan. They also refuse, before changing anything, when a folder they'd have to change can't be written to or read.
 
 Only one undo, redo or restore runs at a time per work tree. If one is killed, its lock is cleared as soon as its process is gone. Ctrl+C during the apply step lets that step finish first. If the apply is killed (`kill -9`) or fails part way, no file is lost: `redo` puts the tree back exactly, and anything the broken run had moved aside is saved as a checkpoint by the next agent-ctrlz command.
 

@@ -268,12 +268,12 @@ async function applyPlan(ctx, opts) {
   const todo = pl.changes.filter((ch) => !(ch.status === 'D' && pl.keep.has(ch.path)));
   out(c.bold(title));
   if (pl.blocked.length) {
-    err(c.red('\nRefusing: this would destroy files that are not saved anywhere.'));
+    err(c.red('\nRefusing: this would destroy files that are not saved anywhere, or can only be done in part:'));
     for (const b of pl.blocked) err(`  ${b.path} ${b.reason}`);
     if (pl.blocked.every((b) => b.forceable)) {
       err('\nRe-run with --force to save those files in the safety checkpoint and replace them anyway.');
     } else {
-      err('\nMove that out of the way yourself (or make it readable), then run this again.');
+      err('\nMove that out of the way yourself (or fix its permissions), then run this again.');
     }
     out('Nothing changed.');
     return 1;

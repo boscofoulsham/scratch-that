@@ -30,7 +30,8 @@ Options:
   -y, --yes           apply without asking (undo, redo, restore, prune)
   --dry-run           show what would change, change nothing
   --force             let undo/redo/restore replace a folder that holds ignored
-                      files (they are saved in the safety checkpoint first)
+                      files, or files git stored differently from the bytes on
+                      disk (they are saved in a checkpoint first)
   -C <dir>            run as if started in <dir>
   -h, --help          this help
   -v, --version       print the version

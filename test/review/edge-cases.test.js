@@ -140,7 +140,8 @@ test('review: CRLF files keep their exact bytes through undo with core.autocrlf=
   write(dir, 'win.txt', 'line1\r\nline2\r\n');
   const bytes = fs.readFileSync(path.join(dir, 'win.txt'));
   turn(dir, 'edit win', () => write(dir, 'win.txt', 'changed\r\n'));
-  assert.equal((await undo(dir)).code, 0);
+  const r = await undo(dir);
+  assert.equal(r.code, 0, r.output);
   assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(bytes), `bytes now ${JSON.stringify(read(dir, 'win.txt'))}`);
 });
 
@@ -150,7 +151,8 @@ test('review: CRLF files keep their exact bytes through undo with * text=auto in
   write(dir, 'win.txt', 'line1\r\nline2\r\n');
   const bytes = fs.readFileSync(path.join(dir, 'win.txt'));
   turn(dir, 'delete win', () => fs.rmSync(path.join(dir, 'win.txt')));
-  assert.equal((await undo(dir)).code, 0);
+  const r = await undo(dir);
+  assert.equal(r.code, 0, r.output);
   assert.ok(fs.readFileSync(path.join(dir, 'win.txt')).equals(bytes), `bytes now ${JSON.stringify(read(dir, 'win.txt'))}`);
 });
 
