@@ -399,33 +399,6 @@ export function verifyRecoverable(repo, savedTree, p) {
   return problems;
 }
 
-/** Remove folders above `file` that are now empty. Returns the ones removed. */
-function removeEmptyParents(top, file, keepDirs) {
-  const removed = [];
-  let dir = path.dirname(file);
-  while (dir.startsWith(top) && dir !== top) {
-    const rel = path.relative(top, dir).split(path.sep).join('/');
-    if (keepDirs.has(rel)) break;
-    try {
-      fs.rmdirSync(dir);
-    } catch {
-      break; // not empty (or already gone)
-    }
-    removed.push(rel);
-    dir = path.dirname(dir);
-  }
-  return removed;
-}
-
-/** Remove a directory tree that contains only empty directories. Throws otherwise. */
-function removeEmptyTree(abs) {
-  for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
-    if (!e.isDirectory()) throw new Error(`refusing to remove ${abs}: it is not empty`);
-    removeEmptyTree(path.join(abs, e.name));
-  }
-  fs.rmdirSync(abs);
-}
-
 // Trash folders of applies running in this process (so recovery skips them).
 const ACTIVE = new Set();
 
@@ -594,25 +567,71 @@ class Apply {
     }
   }
 
-  /** Move the file or symlink at `rel` into the trash. Returns its slot, or null if it was gone. */
-  displace(rel, abs) {
+  /**
+   * Make the work tree folder `relDir` ('' = the top) the current directory
+   * of this process, and check that it is the real folder: every folder from
+   * the top down to it is a real folder (no symlinks), and the folder the
+   * process is now in is that same folder (device and inode). Every rename,
+   * link and mkdir after this uses a name relative to it, so a folder swapped
+   * for a symlink (or moved) after the check can't redirect them outside the
+   * work tree: they still land in the folder that was checked.
+   * Returns 'ok', 'missing', 'not-dir' or 'link'.
+   */
+  pin(relDir) {
+    const top = this.repo.top;
+    const abs = relDir ? this.abs(relDir) : top;
+    try {
+      process.chdir(abs);
+    } catch (e) {
+      if (e.code === 'ENOENT') return 'missing';
+      if (e.code === 'ENOTDIR') return 'not-dir';
+      throw e;
+    }
+    let st = fs.statSync(top);
+    let cur = top;
+    for (const part of relDir ? relDir.split('/') : []) {
+      cur = path.join(cur, part);
+      st = lstat(cur);
+      if (!st) return 'missing';
+      if (st.isSymbolicLink()) return 'link';
+      if (!st.isDirectory()) return 'not-dir';
+    }
+    const here = fs.statSync('.');
+    if (here.dev !== st.dev || here.ino !== st.ino) return 'link';
+    return 'ok';
+  }
+
+  /** pin(), with a skip recorded for `rel` when the folder isn't the real one. */
+  pinFor(rel, relDir) {
+    const where = this.pin(relDir);
+    if (where === 'link') this.skip(rel, `${relDir || '.'} is no longer the folder it was (replaced by a link or moved while this ran), so nothing was done through it`);
+    else if (where === 'not-dir') this.skip(rel, 'a folder above it was replaced by a file while this ran');
+    return where;
+  }
+
+  /**
+   * Move the file or symlink `name` (in the pinned folder; `rel` is its path
+   * in the work tree) into the trash. Returns its slot, or null if it was gone.
+   */
+  displace(rel, name) {
     const slot = this.slotFor(rel);
     try {
-      fs.renameSync(abs, slot.file);
+      fs.renameSync(name, slot.file);
     } catch (e) {
       if (e.code === 'ENOENT') return null;
       if (e.code !== 'EXDEV') throw e;
       // .git is on another file system: park it next to the original instead
       // (recorded first, so an interrupted run can still find it).
-      const side = path.join(path.dirname(abs), `.${path.basename(abs)}.scratch-that-${this.id}-${this.n++}`);
-      fs.appendFileSync(path.join(this.dir, 'aside'), `${rel}\0${side}\0`);
+      const side = `.${name}.scratch-that-${this.id}-${this.n++}`;
+      fs.appendFileSync(path.join(this.dir, 'aside'), `${rel}\0${path.join(path.dirname(this.abs(rel)), side)}\0`);
       try {
-        fs.renameSync(abs, side);
+        fs.renameSync(name, side);
       } catch (e2) {
         if (e2.code === 'ENOENT') return null;
         throw e2;
       }
-      slot.file = side;
+      slot.file = path.join(path.dirname(this.abs(rel)), side);
+      slot.local = side; // valid while the same folder is pinned
     }
     this.touched = true;
     return slot;
@@ -620,24 +639,28 @@ class Apply {
 
   /** A moved file: delete it if the safety checkpoint has exactly its bytes, else keep it. */
   settle(slot) {
-    if (sameAs(slot.file, this.saved.get(slot.rel), this.algo)) fs.rmSync(slot.file, { force: true });
+    const file = slot.local || slot.file;
+    if (sameAs(file, this.saved.get(slot.rel), this.algo)) fs.rmSync(file, { force: true });
     else this.rescued.push(slot);
+    delete slot.local;
   }
 
-  /** Put a moved file back where it was, never over something new. */
-  putBack(slot, abs) {
+  /** Put a moved file back as `name` in the pinned folder, never over something new. */
+  putBack(slot, name) {
+    const file = slot.local || slot.file;
+    delete slot.local;
     try {
-      const st = fs.lstatSync(slot.file);
-      if (st.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(slot.file, { encoding: 'buffer' }), abs);
-      else fs.linkSync(slot.file, abs);
-      fs.rmSync(slot.file, { force: true });
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(file, { encoding: 'buffer' }), name);
+      else fs.linkSync(file, name);
+      fs.rmSync(file, { force: true });
       return;
     } catch {
       /* try a rename below */
     }
     try {
-      if (!lstat(abs)) {
-        fs.renameSync(slot.file, abs);
+      if (!lstat(name)) {
+        fs.renameSync(file, name);
         return;
       }
     } catch {
@@ -646,55 +669,76 @@ class Apply {
     this.rescued.push(slot); // couldn't put it back: keep it, it gets saved
   }
 
-  /** 'ok' when every parent of `rel` is a real folder, 'missing' or 'not-dir' otherwise. */
-  parents(rel) {
-    const parts = rel.split('/');
-    let cur = '';
-    for (let i = 0; i < parts.length - 1; i++) {
-      cur = cur ? `${cur}/${parts[i]}` : parts[i];
-      if (this.okDirs.has(cur)) continue;
-      const st = lstat(this.abs(cur));
-      if (!st) return 'missing';
-      if (!st.isDirectory()) return 'not-dir';
-      this.okDirs.add(cur);
+  /** Remove the folders above `rel` that are now empty, except `keepDirs`. */
+  removeEmptyParents(rel, keepDirs) {
+    let dir = path.posix.dirname(rel);
+    while (dir !== '.' && !keepDirs.has(dir)) {
+      const parent = path.posix.dirname(dir);
+      if (this.pin(parent === '.' ? '' : parent) !== 'ok') break;
+      try {
+        fs.rmdirSync(path.posix.basename(dir));
+      } catch {
+        break; // not empty (or already gone)
+      }
+      this.okDirs.delete(dir);
+      dir = parent;
     }
-    return 'ok';
+  }
+
+  /** Remove the work tree folder `rel` if it holds only empty folders. Throws otherwise. */
+  removeEmptyTree(rel) {
+    if (this.pin(rel) !== 'ok') throw new Error(`${rel} is no longer the folder it was`);
+    for (const e of fs.readdirSync('.', { withFileTypes: true })) {
+      if (!e.isDirectory()) throw new Error(`refusing to remove ${rel}: it is not empty`);
+      this.removeEmptyTree(`${rel}/${e.name}`);
+    }
+    const parent = path.posix.dirname(rel);
+    if (this.pin(parent === '.' ? '' : parent) !== 'ok') throw new Error(`${parent} is no longer the folder it was`);
+    fs.rmdirSync(path.posix.basename(rel));
+    this.okDirs.delete(rel);
   }
 
   remove(rel, keepDirs) {
-    const where = this.parents(rel);
-    if (where === 'missing') return; // already gone
-    if (where === 'not-dir') return this.skip(rel, 'a folder above it was replaced by a file or link while this ran');
-    const abs = this.abs(rel);
-    const st = lstat(abs);
+    const dir = path.posix.dirname(rel);
+    const where = this.pinFor(rel, dir === '.' ? '' : dir);
+    if (where !== 'ok') return; // 'missing': already gone; otherwise pinFor recorded the skip
+    const name = path.posix.basename(rel);
+    const st = lstat(name);
     if (!st || st.isDirectory()) return; // gone, or a folder made here since: left alone
-    const slot = this.displace(rel, abs);
+    const slot = this.displace(rel, name);
     if (slot) this.settle(slot);
-    for (const d of removeEmptyParents(this.repo.top, abs, keepDirs)) this.okDirs.delete(d);
+    this.removeEmptyParents(rel, keepDirs);
   }
 
-  /** Make every parent of `rel` a folder. Something in the way (made since the checks) is moved aside first. */
+  /**
+   * Make every parent of `rel` a folder. Something in the way (made since
+   * the checks) is moved aside first. Each folder is made from its own
+   * checked parent; `okDirs` only remembers which ones exist, and the caller
+   * pins the last one, which checks the whole chain again.
+   */
   makeParents(rel) {
     const parts = rel.split('/');
     let cur = '';
     for (let i = 0; i < parts.length - 1; i++) {
+      const parent = cur;
       cur = cur ? `${cur}/${parts[i]}` : parts[i];
       if (this.okDirs.has(cur)) continue;
-      const abs = this.abs(cur);
-      let st = lstat(abs);
+      if (this.pinFor(rel, parent) !== 'ok') return false;
+      const name = parts[i];
+      let st = lstat(name);
       if (st && !st.isDirectory()) {
-        const slot = this.displace(cur, abs);
+        const slot = this.displace(cur, name);
         if (slot) this.settle(slot);
-        st = lstat(abs);
+        st = lstat(name);
       }
       if (!st) {
         try {
-          fs.mkdirSync(abs);
+          fs.mkdirSync(name);
           this.touched = true;
         } catch (e) {
           if (e.code !== 'EEXIST') throw e;
         }
-        st = lstat(abs);
+        st = lstat(name);
       }
       if (!st || !st.isDirectory()) {
         this.skip(rel, `${cur} could not be made a folder`);
@@ -705,54 +749,76 @@ class Apply {
     return true;
   }
 
+  /** Pin the folder `rel` goes in, making it first if needed. */
+  pinParent(rel) {
+    const dir = path.posix.dirname(rel);
+    const relDir = dir === '.' ? '' : dir;
+    for (let tries = 0; tries < 2; tries++) {
+      if (!this.makeParents(rel)) return false;
+      const where = this.pin(relDir);
+      if (where === 'ok') return true;
+      if (where === 'link') {
+        this.pinFor(rel, relDir); // records the skip
+        return false;
+      }
+      // A folder remembered as made was removed or replaced by a file since:
+      // forget the chain and make it again (once).
+      for (const d of [...this.okDirs]) if (relDir === d || relDir.startsWith(`${d}/`)) this.okDirs.delete(d);
+    }
+    this.skip(rel, `${relDir} could not be made a folder`);
+    return false;
+  }
+
   put(rel, src) {
-    if (!this.makeParents(rel)) return;
-    const abs = this.abs(rel);
-    let st = lstat(abs);
+    if (!this.pinParent(rel)) return;
+    const name = path.posix.basename(rel);
+    let st = lstat(name);
     if (st && st.isDirectory()) {
       // A folder that becomes a file. plan() made sure everything in it was
       // deleted above, so it holds at most empty folders now.
       try {
-        removeEmptyTree(abs);
+        this.removeEmptyTree(rel);
       } catch {
         return this.skip(rel, 'a folder with files in it is there now');
       }
-      st = null;
+      if (!this.pinParent(rel)) return;
+      st = lstat(name);
+      if (st) return this.skip(rel, 'something was made at this path while this ran');
     }
-    const old = st ? this.displace(rel, abs) : null;
+    const old = st ? this.displace(rel, name) : null;
     try {
-      this.place(rel, abs, src);
+      this.place(rel, name, src);
     } catch (e) {
-      if (old) this.putBack(old, abs);
+      if (old) this.putBack(old, name);
       throw e;
     }
     if (old) this.settle(old);
   }
 
-  /** Create `abs` from staged content without ever replacing an existing file. */
-  place(rel, abs, src) {
+  /** Create `name` in the pinned folder from staged content, never replacing an existing file. */
+  place(rel, name, src) {
     for (let i = 0; ; i++) {
       try {
-        if (src.link) fs.symlinkSync(src.link, abs);
-        else this.linkIn(src.file, abs);
+        if (src.link) fs.symlinkSync(src.link, name);
+        else this.linkIn(src.file, name);
         this.touched = true;
         return;
       } catch (e) {
         if (e.code !== 'EEXIST' || i >= 5) throw e;
         // Something was saved at this path a moment ago: move it aside
         // (it is kept unless its bytes are saved), then try again.
-        const st = lstat(abs);
+        const st = lstat(name);
         if (st && st.isDirectory()) return this.skip(rel, 'a folder was made at this path while this ran');
-        const slot = st ? this.displace(rel, abs) : null;
+        const slot = st ? this.displace(rel, name) : null;
         if (slot) this.settle(slot);
       }
     }
   }
 
-  linkIn(stageFile, abs) {
+  linkIn(stageFile, name) {
     if (!this.copyOnly) {
       try {
-        fs.linkSync(stageFile, abs);
+        fs.linkSync(stageFile, name);
         return;
       } catch (e) {
         if (!NO_LINK.has(e.code)) throw e;
@@ -760,7 +826,7 @@ class Apply {
       }
     }
     // COPYFILE_EXCL: fails with EEXIST instead of replacing.
-    fs.copyFileSync(stageFile, abs, fs.constants.COPYFILE_EXCL);
+    fs.copyFileSync(stageFile, name, fs.constants.COPYFILE_EXCL);
   }
 
   /** Save anything kept, then remove this run's trash folder. */
@@ -792,10 +858,26 @@ export function applyTree(repo, fromTree, toTree, { changes, keep = new Set(), k
     (c) => !(c.status === 'D' && keep.has(c.path)),
   );
   const op = new Apply(repo, fromTree, toTree);
+  // The apply moves the process from folder to folder (see Apply.pin); put it
+  // back where it was afterwards.
+  let cwd = null;
+  try {
+    cwd = process.cwd();
+  } catch {
+    /* the current folder was deleted */
+  }
   try {
     return runApply(op, todo, keepDirs, meta);
   } finally {
     ACTIVE.delete(op.id);
+    for (const d of [cwd, repo.top]) {
+      try {
+        if (d) process.chdir(d);
+        break;
+      } catch {
+        /* try the next */
+      }
+    }
   }
 }
 
@@ -810,6 +892,12 @@ function runApply(op, todo, keepDirs, meta) {
     for (const rel of writes) op.put(rel, staged.get(rel));
   } catch (e) {
     failure = e;
+  }
+  // finish() runs git, and saves files by absolute path: leave the work tree.
+  try {
+    process.chdir(op.repo.top);
+  } catch {
+    /* the paths it uses are absolute */
   }
   let checkpoints = [];
   try {

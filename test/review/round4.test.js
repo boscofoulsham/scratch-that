@@ -480,7 +480,7 @@ test('R4: a file hard-linked to a file outside the repo: undo and redo replace t
   assert.equal(read(outside, 'shared.txt'), 'agent\n');
 });
 
-test('R4-L1: a folder swapped for a symlink to an outside folder WHILE undo runs: nothing outside the repo is changed', { ...T, todo: 'R4-L1: folders checked once are cached, so undo writes and moves files through the new symlink (nothing is lost: the outside files go to a rescued checkpoint)' }, async () => {
+test('R4-L1: a folder swapped for a symlink to an outside folder WHILE undo runs: nothing outside the repo is changed', T, async () => {
   const dir = makeRepo();
   const outside = tmpDir('outside-');
   for (let i = 0; i < 4; i++) write(outside, `f${i}.txt`, `OUTSIDE ${i}\n`);
@@ -492,6 +492,7 @@ test('R4-L1: a folder swapped for a symlink to an outside folder WHILE undo runs
     write(dir, 'data/zz-new.txt', 'new\n');
     for (let i = 0; i < 4; i++) write(dir, `data/f${i}.txt`, `agent ${i}\n`);
   });
+  const preUndo = disk(dir);
   const orig = fs.rmSync;
   let fired = false;
   fs.rmSync = function (p, o) {
@@ -509,11 +510,15 @@ test('R4-L1: a folder swapped for a symlink to an outside folder WHILE undo runs
     fs.rmSync = orig;
   }
   assert.ok(fired);
-  // Nothing lost: the outside files' bytes are in a checkpoint...
-  const v = everyVersion(dir);
-  for (let i = 0; i < 4; i++) assert.ok(v.get(`data/f${i}.txt`)?.has(blobSha(Buffer.from(`OUTSIDE ${i}\n`))), r.output);
-  // ...but the outside folder should not have been touched at all.
+  // The outside folder is not touched at all (so nothing of it is lost)...
   assert.ok(sameMap(disk(outside), outsideBefore), `undo changed files outside the work tree\n${r.output}`);
+  // ...nothing in the repo is lost (the real folder, now data.moved-by-tool,
+  // was saved under data/ in the safety checkpoint)...
+  assertNothingLost(assert, dir, { 'pre-undo': preUndo }, 'R4-L1');
+  // ...and the symlink that appeared where undo needed a folder was moved
+  // aside (not followed) and saved as a rescued checkpoint.
+  assert.ok(everyVersion(dir).get('data')?.has(blobSha(Buffer.from(outside))), r.output);
+  assert.match(r.output, /changed while this ran \(data\)/);
 });
 
 // ================================================================ case-only renames
