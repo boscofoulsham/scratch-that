@@ -66,6 +66,7 @@ export function gitRaw(args, opts = {}) {
     input: opts.input,
     encoding: 'utf8',
     maxBuffer: 1024 * 1024 * 512,
+    detached: !!opts.shielded && process.platform !== 'win32', // see git() below
   });
   if (result.error) {
     if (result.error.code === 'ENOENT') {

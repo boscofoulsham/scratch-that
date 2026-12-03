@@ -32,7 +32,44 @@ function load(cwd) {
   const currentTree = snapshotTree(repo);
   const turns = buildTurns(checkpoints, currentTree);
   const state = loadState(repo);
-  return { repo, checkpoints, currentTree, turns, state };
+  const interrupted = interruptedApply(state, checkpoints);
+  if (interrupted) reportInterrupted(interrupted);
+  return { repo, checkpoints, currentTree, turns, state, interrupted };
+}
+
+const sameEntry = (a, b) =>
+  !!a && !!b && a.savedSeq === b.savedSeq && a.savedTree === b.savedTree && a.targetTree === b.targetTree;
+
+/**
+ * An undo/redo/restore that was killed or failed part way leaves
+ * state.applying behind (written before the apply, cleared after it). Its
+ * entry is still the top of the redo stack, so:
+ *   - `redo` goes to entry.savedTree: the files as they were before the undo
+ *     (or restore) that the entry records; after a stopped redo, that is
+ *     finishing the redo.
+ *   - `undo` with no number goes to entry.targetTree and keeps the entry.
+ * Returns the record, or null (none, its process is still running, or an
+ * agent turn has started since, so the files have moved on).
+ */
+function interruptedApply(state, checkpoints) {
+  const a = state.applying;
+  if (!a || !a.entry) return null;
+  if (a.pid !== process.pid && stillRunning(a.pid, a.start)) return null;
+  if (checkpoints.some((cp) => cp.kind === 'turn-start' && cp.seq > a.savedSeq)) return null;
+  return sameEntry(state.stack[state.stack.length - 1], a.entry) ? a : null;
+}
+
+function reportInterrupted(a) {
+  const what = a.op === 'redo' ? 'A redo' : a.op === 'restore' ? 'A restore' : 'An undo';
+  const lines = [`${what} was stopped part way (killed, or an error), so files may be a mix of before and after it. Nothing is lost.`];
+  if (a.op === 'redo') {
+    lines.push(`  \`npx scratch-that redo\` finishes it.`);
+    lines.push(`  \`npx scratch-that restore ${a.savedSeq}\` puts the files back exactly as they were before it.`);
+  } else {
+    lines.push(`  \`npx scratch-that redo\` puts the files back exactly as they were before it (checkpoint ${a.savedSeq}).`);
+    lines.push(`  \`npx scratch-that ${a.finish}\` finishes it.`);
+  }
+  err(c.yellow(lines.join('\n')));
 }
 
 /** If the tree is still where the last undo/redo left it, return that entry. */
@@ -287,6 +324,7 @@ async function applyPlan(ctx, opts) {
   if (!todo.length) {
     out('Nothing to change: the working tree already matches that state.');
     excludedNote();
+    if (ctx.interrupted && !dryRun) settleInterrupted(repo, ctx.interrupted, opts.onDone);
     return 0;
   }
   out(`\n${todo.length} file${todo.length === 1 ? '' : 's'} will change:`);
@@ -330,7 +368,7 @@ async function applyPlan(ctx, opts) {
   const release = acquireLock(repo);
   try {
     reportRecovered(recoverInterrupted(repo));
-    return applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage });
+    return applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage, onDone: opts.onDone, finish: opts.finish });
   } finally {
     release();
   }
@@ -351,7 +389,26 @@ function installSignalExit() {
 const WAITING =
   '\nFiles changed while waiting, so the plan above is out of date. Nothing changed; run the command again.';
 
-function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage }) {
+/** The tree already is where an interrupted apply's command would take it: forget the record. */
+function settleInterrupted(repo, a, onDone) {
+  let release;
+  try {
+    release = acquireLock(repo);
+  } catch {
+    return;
+  }
+  try {
+    const s = loadState(repo);
+    if (!sameEntry(s.applying?.entry, a.entry)) return;
+    delete s.applying;
+    if (onDone) onDone(s);
+    saveState(repo, s);
+  } finally {
+    release();
+  }
+}
+
+function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, mutateState, doneMessage, onDone, finish }) {
   // Re-check after the prompt: anything written while it was open must be in
   // the safety checkpoint, and the plan must still be the one shown.
   const snap = snapshot(repo, { forcePaths: pl.usedForcePaths });
@@ -368,6 +425,14 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
   const state = loadState(repo);
   mutateState(state, saved);
   state.lastApplied = { tree: targetTree, time: new Date().toISOString() };
+  // Recorded until the apply is done, so that if it's killed or fails part
+  // way the next command knows how to go back or finish (interruptedApply).
+  const entry = state.stack[state.stack.length - 1];
+  if (entry) {
+    state.applying = { op: saveKind, pid: process.pid, start: procStart(process.pid), savedSeq: saved.seq, entry, finish: finish || saveKind };
+  } else {
+    delete state.applying;
+  }
   saveState(repo, state);
 
   // Every existing file about to be replaced or deleted must have exactly its
@@ -413,18 +478,34 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
     }
     err(c.red(`\nStopped part way: ${e.message}`));
     if (e.result) rescuedNote(e.result);
-    err(`Your files from before were saved as a checkpoint (id ${saved.seq}). Run \`npx scratch-that redo\` (or \`npx scratch-that restore ${saved.seq}\`) to put them back.`);
+    if (saveKind === 'redo') {
+      err(`Nothing is lost. Run \`npx scratch-that redo\` to finish it, or \`npx scratch-that restore ${saved.seq}\` to put the files back exactly as they were before it.`);
+    } else {
+      err(`Nothing is lost. Run \`npx scratch-that redo\` to put the files back exactly as they were before this (checkpoint ${saved.seq}), or \`npx scratch-that ${finish || saveKind}\` to finish it.`);
+    }
     throw e;
   }
+  // Done: forget the in-progress record (and let redo drop its entry now).
+  const done = loadState(repo);
+  delete done.applying;
+  if (onDone) onDone(done);
+  saveState(repo, done);
 
   // Force the written paths into scratch-that's index: a file put back while
   // a .gitignore rule hides it must still be in the next snapshots.
   const written = now.changes.filter((ch) => ch.status !== 'D').map((ch) => ch.path);
-  const after = snapshot(repo, { forcePaths: written });
   const excluded = new Set(now.excluded.map((x) => x.path));
-  const left = actionable(diffTrees(repo, after.tree, targetTree)).filter(
-    (ch) => !(ch.status === 'D' && now.keep.has(ch.path)) && !excluded.has(ch.path),
-  );
+  let left = [];
+  try {
+    const after = snapshot(repo, { forcePaths: written });
+    left = actionable(diffTrees(repo, after.tree, targetTree)).filter(
+      (ch) => !(ch.status === 'D' && now.keep.has(ch.path)) && !excluded.has(ch.path),
+    );
+  } catch (e) {
+    // The apply is done and recorded; only the closing check failed.
+    err(c.yellow(`
+Applied, but could not check the result afterwards (${e.message}).`));
+  }
   if (result.skipped.length) {
     err(c.yellow(`\n${result.skipped.length} path(s) were left as they are:`));
     for (const s of result.skipped.slice(0, 20)) err(c.yellow(`  ${s.path}  (${s.reason})`));
@@ -473,9 +554,13 @@ export async function cmdUndo({ cwd, n, yes = false, dryRun = false, force = fal
     err(NO_TURNS);
     return 1;
   }
-  const pos = currentPosition(state, currentTree);
+  const intr = ctx.interrupted;
+  const pos = intr ? null : currentPosition(state, currentTree);
   let k;
-  if (n == null) {
+  if (n == null && intr && intr.entry.targetSeq != null && turnsBackOf(turns, intr.entry.targetSeq)) {
+    // Finish the stopped undo (or go back to where a stopped redo started).
+    k = turnsBackOf(turns, intr.entry.targetSeq);
+  } else if (n == null) {
     const base = pos && pos.targetSeq != null ? turnsBackOf(turns, pos.targetSeq) : 0;
     k = base + 1;
   } else {
@@ -500,17 +585,27 @@ export async function cmdUndo({ cwd, n, yes = false, dryRun = false, force = fal
     flagged,
     saveKind: 'undo',
     saveMeta: { note: `before undo to turn start ${t.start.seq}`, agent: 'scratch-that' },
+    finish: n == null ? 'undo' : `undo ${n}`,
     mutateState(s, saved) {
-      if (!pos) s.stack = []; // the old redo chain no longer applies
-      s.stack.push({
-        savedSeq: saved.seq,
-        savedTree: saved.tree,
-        targetSeq: t.start.seq,
-        targetTree: t.start.tree,
-      });
+      pushEntry(s, intr, pos, saved, t.start.seq, t.start.tree);
     },
     doneMessage: `Done. ${c.cyan('npx scratch-that redo')} puts it back.`,
   });
+}
+
+/**
+ * Record an undo/restore on the redo stack. After a stopped apply, the
+ * half-done tree is not a state worth going back to: the new entry replaces
+ * the stopped one and keeps its "before" state, so redo still goes there.
+ */
+function pushEntry(s, intr, pos, saved, targetSeq, targetTree) {
+  const top = s.stack[s.stack.length - 1];
+  if (intr && sameEntry(top, intr.entry)) {
+    s.stack[s.stack.length - 1] = { savedSeq: top.savedSeq, savedTree: top.savedTree, targetSeq, targetTree };
+    return;
+  }
+  if (!pos) s.stack = []; // the old redo chain no longer applies
+  s.stack.push({ savedSeq: saved.seq, savedTree: saved.tree, targetSeq, targetTree });
 }
 
 // ---------------------------------------------------------------- redo
@@ -537,8 +632,10 @@ export async function cmdRedo({ cwd, yes = false, dryRun = false, force = false 
     force,
     saveKind: 'redo',
     saveMeta: { note: `before redo of checkpoint ${top.savedSeq}`, agent: 'scratch-that' },
-    mutateState(s) {
-      s.stack.pop();
+    // The entry stays until the redo is done, so a stopped redo can be run again.
+    mutateState() {},
+    onDone(s) {
+      if (sameEntry(s.stack[s.stack.length - 1], top)) s.stack.pop();
     },
     doneMessage: 'Done.',
   });
@@ -553,7 +650,8 @@ export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force =
     err(`No checkpoint with id ${id}. See \`npx scratch-that list --all\`.`);
     return 1;
   }
-  const pos = currentPosition(ctx.state, ctx.currentTree);
+  const intr = ctx.interrupted;
+  const pos = intr ? null : currentPosition(ctx.state, ctx.currentTree);
   return applyPlan(ctx, {
     target: cp,
     title: `Restore checkpoint ${cp.seq} (${cp.kind}, ${ago(cp.time)})`,
@@ -562,14 +660,9 @@ export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force =
     force,
     saveKind: 'restore',
     saveMeta: { note: `before restore of checkpoint ${cp.seq}`, agent: 'scratch-that' },
+    finish: `restore ${cp.seq}`,
     mutateState(s, saved) {
-      if (!pos) s.stack = [];
-      s.stack.push({
-        savedSeq: saved.seq,
-        savedTree: saved.tree,
-        targetSeq: cp.kind === 'turn-start' ? cp.seq : null,
-        targetTree: cp.tree,
-      });
+      pushEntry(s, intr, pos, saved, cp.kind === 'turn-start' ? cp.seq : null, cp.tree);
     },
     doneMessage: `Done. ${c.cyan('npx scratch-that redo')} puts it back.`,
   });

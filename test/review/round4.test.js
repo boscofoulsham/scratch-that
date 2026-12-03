@@ -380,7 +380,7 @@ test('R4: undo killed, then redo killed at every step: nothing lost, and a final
   assert.ok(m > 10, `only ${m - 1} redo kill points reached`);
 });
 
-test('R4-L3b: a redo that fails part way says "run redo", and redo then finishes it', { ...T, todo: 'R4-L3b: the redo entry is popped before the apply, so the advised `redo` answers "Nothing to redo" (restore <id>, also printed, works)' }, async () => {
+test('R4-L3b: a redo that fails part way says "run redo", and redo then finishes it', T, async () => {
   const { template, before } = await setup();
   const dir = copyRepo(template, tmpDir());
   assert.equal((await quiet(() => cmdUndo({ cwd: dir, yes: true }))).code, 0);
@@ -401,7 +401,7 @@ test('R4-L3b: a redo that fails part way says "run redo", and redo then finishes
   assert.ok(sameMap(disk(dir), before));
 });
 
-test('R4-L3: after an undo is killed, running undo again and then redo returns the pre-undo tree', { ...T, todo: 'R4-L3: the second undo drops the redo entry, so redo returns the half-applied tree (pre-undo state only via restore <id>)' }, async () => {
+test('R4-L3: after an undo is killed, running undo again and then redo returns the pre-undo tree', T, async () => {
   const { template, before } = await setup();
   const script = path.join(tmpDir(), 'kill.mjs');
   fs.writeFileSync(script, killScript(ROOT));

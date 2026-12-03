@@ -564,12 +564,19 @@ export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
   // Allocate the next sequence number. update-ref with an empty old value
   // refuses to overwrite, so two hooks racing cannot clobber each other.
   let seq = nextSeq(repo);
+  let last = '';
   for (let i = 0; i < 50; i++, seq++) {
     const ref = `${repo.refPrefix}${String(seq).padStart(8, '0')}`;
-    const ok = git(['update-ref', ref, commit, ''], { cwd: repo.top, allowFail: true, shielded: true });
-    if (ok !== null) return { seq, ref, commit, tree, ...record };
+    const r = gitRaw(['update-ref', ref, commit, ''], { cwd: repo.top, shielded: true });
+    if (r.status === 0) return { seq, ref, commit, tree, ...record };
+    last = r.stderr.trim();
+    // Taken by another process: try the next number. Anything else (a full
+    // disk, permissions) is reported as it is.
+    if (gitRaw(['rev-parse', '-q', '--verify', ref], { cwd: repo.top }).status !== 0) {
+      throw new Error(`could not save a checkpoint: ${last || 'git update-ref failed'}`);
+    }
   }
-  throw new Error('could not allocate a checkpoint ref');
+  throw new Error(`could not allocate a checkpoint ref${last ? ` (${last})` : ''}`);
 }
 
 function nextSeq(repo) {

@@ -165,10 +165,12 @@ test('review: interrupted undo (killed after deletions, before writes) can be re
   const before = tree(dir);
   // Simulate a failure in the write step: every hard link into the work tree
   // fails with an I/O error. (Updated by the builder in round 4: undo no
-  // longer runs git checkout-index, it links staged files into place.)
+  // longer runs git checkout-index, it links staged files into place. Since
+  // R4-L1 it links by a name relative to the folder it is in, hence resolve.)
   const realLink = fs.linkSync;
   fs.linkSync = function (src, dest) {
-    if (String(dest).startsWith(dir) && !String(dest).includes(`${path.sep}.git${path.sep}`)) {
+    const d = path.resolve(String(dest));
+    if (d.startsWith(dir) && !d.includes(`${path.sep}.git${path.sep}`)) {
       throw Object.assign(new Error('EIO: simulated crash'), { code: 'EIO' });
     }
     return realLink.call(this, src, dest);

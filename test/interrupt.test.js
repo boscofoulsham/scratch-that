@@ -246,7 +246,8 @@ test('a save that lands between moving a file aside and linking its old content 
   let fired = false;
   for (const name of Object.keys(real)) {
     fs[name] = function (src, dest, ...rest) {
-      if (!fired && String(dest) === path.join(dir, 'notes.txt')) {
+      // dest is relative to the folder the apply has pinned (see Apply.pin).
+      if (!fired && path.resolve(String(dest)) === path.join(dir, 'notes.txt')) {
         fired = true;
         fs.writeFileSync(dest, USER_SAVE);
       }
