@@ -15,7 +15,7 @@ const sleep = (ms, signal) =>
  * it is saved as a turn-start; once nothing has changed for `quiet` ms, the
  * settled state is saved as the turn-end.
  *
- * Polling (not fs.watch) keeps behaviour the same on every OS and Node 18,
+ * Polling (not fs.watch) keeps behaviour the same on every OS and Node version,
  * and `git add` on a copied index only re-reads files whose stat changed.
  */
 export async function watch(repo, { interval = 1000, quiet = 2000, signal, onEvent = () => {} } = {}) {

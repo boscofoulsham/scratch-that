@@ -18,9 +18,9 @@ export function shQuote(s) {
 
 /** The command agents should run. Prefers a stable local path over npx. */
 export function defaultRunner() {
-  const script = fileURLToPath(new URL('../bin/agent-ctrlz.js', import.meta.url));
+  const script = fileURLToPath(new URL('../bin/scratch-that.js', import.meta.url));
   // Running from the npx cache: that path can disappear, so pin the version.
-  if (/[\\/]_npx[\\/]/.test(script)) return `npx -y agent-ctrlz@${VERSION}`;
+  if (/[\\/]_npx[\\/]/.test(script)) return `npx -y scratch-that@${VERSION}`;
   // Use `node` from PATH only if it is the same version running init now;
   // otherwise pin this exact node binary.
   const r = spawnSync('node', ['--version'], { encoding: 'utf8' });
@@ -64,15 +64,15 @@ export function targets({ top, global }) {
         Stop: { hooks: [{ type: 'command', command: cmd, timeout: 30 }] },
       }),
       note:
-        'Codex skips new hooks until you trust them: open Codex, run /hooks and approve the two agent-ctrlz hooks.' +
+        'Codex skips new hooks until you trust them: open Codex, run /hooks and approve the two scratch-that hooks.' +
         (global ? '' : ' Project hooks in .codex/ also need the project to be trusted.'),
     },
     gemini: {
       label: 'Gemini CLI',
       file: global ? path.join(homeDir(), '.gemini', 'settings.json') : path.join(top, '.gemini', 'settings.json'),
       events: (cmd) => ({
-        BeforeAgent: { matcher: '*', hooks: [{ type: 'command', name: 'agent-ctrlz', command: cmd, timeout: 30000 }] },
-        AfterAgent: { matcher: '*', hooks: [{ type: 'command', name: 'agent-ctrlz', command: cmd, timeout: 30000 }] },
+        BeforeAgent: { matcher: '*', hooks: [{ type: 'command', name: 'scratch-that', command: cmd, timeout: 30000 }] },
+        AfterAgent: { matcher: '*', hooks: [{ type: 'command', name: 'scratch-that', command: cmd, timeout: 30000 }] },
       }),
       note: global
         ? undefined
@@ -103,12 +103,19 @@ function ensureExcluded(repo, rel) {
     /* new file */
   }
   const sep = text && !text.endsWith('\n') ? '\n' : '';
-  fs.appendFileSync(file, `${sep}# added by agent-ctrlz init (local agent settings)\n/${rel}\n`);
+  fs.appendFileSync(file, `${sep}# added by scratch-that init (local agent settings)\n/${rel}\n`);
   return true;
 }
 
+// Hooks written under the tool's name before its first release
+// (agent-ctrlz) count as ours too, so init replaces them and --remove removes them.
 export function isOurHook(h) {
-  return h && typeof h.command === 'string' && h.command.includes('agent-ctrlz') && /\bhook\b/.test(h.command);
+  return (
+    h &&
+    typeof h.command === 'string' &&
+    (h.command.includes('scratch-that') || h.command.includes('agent-ctrlz')) &&
+    /\bhook\b/.test(h.command)
+  );
 }
 
 /** Pure: return new settings with our hooks added (or removed). */
@@ -200,7 +207,7 @@ export function installHooks({ cwd, agents, global = false, remove = false, dryR
         const dir = repo ? path.join(repo.stateDir, 'backups') : path.dirname(t.file);
         fs.mkdirSync(dir, { recursive: true });
         const name = repo ? path.relative(repo.top, t.file).split(path.sep).join('__') : path.basename(t.file);
-        backup = path.join(dir, `${name}.agent-ctrlz-backup-${stamp()}`);
+        backup = path.join(dir, `${name}.scratch-that-backup-${stamp()}`);
         fs.writeFileSync(backup, before);
       }
       if (emptied) {

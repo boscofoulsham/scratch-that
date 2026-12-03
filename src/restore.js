@@ -29,7 +29,7 @@ export function diffTrees(repo, from, to) {
   return changes;
 }
 
-/** Changes that agent-ctrlz will act on (nested repositories are skipped). */
+/** Changes that scratch-that will act on (nested repositories are skipped). */
 export function actionable(changes) {
   return changes.filter((c) => c.oldMode !== GITLINK && c.newMode !== GITLINK);
 }
@@ -197,7 +197,7 @@ export function plan(repo, fromTree, toTree, { force = false, skipped = [] } = {
     if (nestedRepo) {
       blocked.push({
         path: p,
-        reason: `is a folder holding a nested git repo (${nestedRepo.path}); agent-ctrlz never touches nested repos`,
+        reason: `is a folder holding a nested git repo (${nestedRepo.path}); scratch-that never touches nested repos`,
         forceable: false,
       });
       continue;
@@ -439,7 +439,7 @@ const BIG_BLOB = 64 * 1024 * 1024;
  * One undo / redo / restore being applied. Nothing is ever written over or
  * deleted in place:
  *   - Every file or symlink that has to go (deleted, or replaced by new
- *     content) is first renamed into .git/agent-ctrlz/trash/<op>/files/. A
+ *     content) is first renamed into .git/scratch-that/trash/<op>/files/. A
  *     rename is atomic, so a program saving the file at that moment either
  *     saved before it (and its bytes are in the trash) or saves after it (and
  *     its file is simply new, left alone or moved aside like any other).
@@ -604,7 +604,7 @@ class Apply {
       if (e.code !== 'EXDEV') throw e;
       // .git is on another file system: park it next to the original instead
       // (recorded first, so an interrupted run can still find it).
-      const side = path.join(path.dirname(abs), `.${path.basename(abs)}.agent-ctrlz-${this.id}-${this.n++}`);
+      const side = path.join(path.dirname(abs), `.${path.basename(abs)}.scratch-that-${this.id}-${this.n++}`);
       fs.appendFileSync(path.join(this.dir, 'aside'), `${rel}\0${side}\0`);
       try {
         fs.renameSync(abs, side);
@@ -901,7 +901,7 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
       checkpoints.push(
         createCheckpoint(
           repo,
-          { kind: 'rescued', agent: 'agent-ctrlz', note: meta.note || 'files that changed while undo/redo/restore ran', paths: now.map((r) => r.rel).slice(0, 100) },
+          { kind: 'rescued', agent: 'scratch-that', note: meta.note || 'files that changed while undo/redo/restore ran', paths: now.map((r) => r.rel).slice(0, 100) },
           tree,
         ),
       );

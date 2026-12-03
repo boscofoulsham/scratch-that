@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const CLI = path.join(ROOT, 'bin', 'agent-ctrlz.js');
+export const CLI = path.join(ROOT, 'bin', 'scratch-that.js');
 export const FIXTURES = path.join(ROOT, 'test', 'fixtures');
 
 // Every temp folder a test file makes lives under one root per process,
@@ -16,7 +16,7 @@ export const FIXTURES = path.join(ROOT, 'test', 'fixtures');
 let tmpRoot = null;
 function root() {
   if (!tmpRoot) {
-    tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-ctrlz-test-')));
+    tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'scratch-that-test-')));
     process.on('exit', () => {
       if (process.platform !== 'win32') spawnSync('chmod', ['-R', 'u+rwx', tmpRoot]);
       fs.rmSync(tmpRoot, { recursive: true, force: true });

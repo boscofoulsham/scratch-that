@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { makeRepo, write, read, exists, g, userGitState, tree, tmpDir } from './helpers.js';
 import { openRepo, findRepo, snapshotTree, listCheckpoints, createCheckpoint, EMPTY_TREE } from '../src/repo.js';
 import { handleHook } from '../src/hook.js';
@@ -84,18 +85,18 @@ test('findRepo returns null outside git', () => {
   assert.equal(findRepo(tmpDir()), null);
 });
 
-test('checkpoints live under refs/agent-ctrlz and keep metadata', () => {
+test('checkpoints live under refs/scratch-that and keep metadata', () => {
   const dir = makeRepo();
   const repo = openRepo(dir);
   const cp = createCheckpoint(repo, { kind: 'turn-start', agent: 'claude', prompt: 'multi\nline "quoted" prompt' });
-  assert.match(cp.ref, /^refs\/agent-ctrlz\/main\/\d{8}$/);
+  assert.match(cp.ref, /^refs\/scratch-that\/main\/\d{8}$/);
   const [listed] = listCheckpoints(repo);
   assert.equal(listed.prompt, 'multi\nline "quoted" prompt');
   assert.equal(listed.kind, 'turn-start');
   assert.equal(listed.tree, cp.tree);
   // Not visible as a branch, not in HEAD's history.
   assert.equal(g(dir, 'branch', '--list').trim(), '* main');
-  assert.doesNotMatch(g(dir, 'log', '--format=%s', 'HEAD'), /agent-ctrlz/);
+  assert.doesNotMatch(g(dir, 'log', '--format=%s', 'HEAD'), /scratch-that/);
   // Snapshot commits have no parents, so pruning a ref frees its objects.
   assert.equal(g(dir, 'rev-list', '--parents', '-n', '1', cp.commit).trim(), cp.commit);
 });
@@ -291,4 +292,29 @@ test('linked worktrees get their own checkpoint namespace', () => {
   createCheckpoint(linked, { kind: 'turn-start', prompt: 'in worktree' });
   assert.equal(listCheckpoints(main).length, 0);
   assert.equal(listCheckpoints(linked).length, 1);
+});
+
+test('data saved under the old name (.git/agent-ctrlz, refs/agent-ctrlz) is moved over and still works', async () => {
+  const dir = makeRepo();
+  turn(dir, 'edit app', () => write(dir, 'src/app.js', 'agent\n'));
+  const repo = openRepo(dir);
+  const before = listCheckpoints(repo).map((cp) => [cp.seq, cp.commit]);
+  assert.ok(before.length >= 2);
+  // Put everything back where agent-ctrlz kept it.
+  fs.renameSync(repo.stateDir, path.join(repo.gitDir, 'agent-ctrlz'));
+  let input = '';
+  for (const line of g(dir, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/scratch-that/').trim().split('\n')) {
+    const [sha, ref] = line.split(' ');
+    input += `create ${ref.replace('refs/scratch-that/', 'refs/agent-ctrlz/')} ${sha}\ndelete ${ref} ${sha}\n`;
+  }
+  execFileSync('git', ['update-ref', '--stdin'], { cwd: dir, input });
+  assert.equal(g(dir, 'for-each-ref', 'refs/scratch-that/'), '');
+
+  const moved = openRepo(dir);
+  assert.deepEqual(listCheckpoints(moved).map((cp) => [cp.seq, cp.commit]), before);
+  assert.equal(g(dir, 'for-each-ref', 'refs/agent-ctrlz/'), '');
+  assert.equal(fs.existsSync(path.join(repo.gitDir, 'agent-ctrlz')), false);
+  assert.ok(fs.existsSync(path.join(moved.stateDir, 'private-index')));
+  assert.equal(await quiet(() => cmdUndo({ cwd: dir, yes: true })), 0);
+  assert.equal(read(dir, 'src/app.js'), 'console.log("v1");\n');
 });

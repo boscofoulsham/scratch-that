@@ -7,9 +7,9 @@ import { installHooks, detectAgents } from './init.js';
 import { watch } from './watch.js';
 import { out, err, c } from './ui.js';
 
-const HELP = `agent-ctrlz ${VERSION} - checkpoints of your working tree on every coding-agent turn, and undo.
+const HELP = `scratch-that ${VERSION} - checkpoints of your working tree on every coding-agent turn, and undo.
 
-Usage: npx agent-ctrlz <command> [options]
+Usage: npx scratch-that <command> [options]
 
   init [--agent claude,codex,gemini|all] [--global] [--remove] [--dry-run]
                       install agent hooks (default: agents found in your home dir)
@@ -87,7 +87,7 @@ export async function main(argv) {
   } catch (e) {
     if (e instanceof UsageError) {
       err(e.message);
-      err('Run `npx agent-ctrlz --help` for usage.');
+      err('Run `npx scratch-that --help` for usage.');
       return 2;
     }
     throw e;
@@ -133,15 +133,15 @@ export async function main(argv) {
   } catch (e) {
     if (e instanceof UsageError) {
       err(e.message);
-      err('Run `npx agent-ctrlz --help` for usage.');
+      err('Run `npx scratch-that --help` for usage.');
       return 2;
     }
     if (e instanceof NotARepoError) {
       err(e.message);
       return 1;
     }
-    err(`agent-ctrlz: ${e.message}`);
-    if (process.env.AGENT_CTRLZ_DEBUG) err(e.stack);
+    err(`scratch-that: ${e.message}`);
+    if (process.env.SCRATCH_THAT_DEBUG) err(e.stack);
     return 1;
   }
 }
@@ -177,7 +177,7 @@ function runInit(cwd, flags) {
       installed: flags.dryRun ? 'would add hooks to' : 'added hooks to',
       removed: flags.dryRun ? 'would remove hooks from' : 'removed hooks from',
       unchanged: 'already set up in',
-      absent: 'no agent-ctrlz hooks in',
+      absent: 'no scratch-that hooks in',
     }[r.status];
     out(`${c.green('✓')} ${r.label}: ${verb} ${where}`);
     if (r.backup) out(c.dim(`  backup: ${r.backup}`));
@@ -188,7 +188,7 @@ function runInit(cwd, flags) {
   }
   if (!flags.remove && !failed && !flags.dryRun) {
     out(`\nNow use your agent as usual. Each prompt saves a checkpoint first.`);
-    out(`Then: ${c.cyan('npx agent-ctrlz list')}, ${c.cyan('npx agent-ctrlz undo')}`);
+    out(`Then: ${c.cyan('npx scratch-that list')}, ${c.cyan('npx scratch-that undo')}`);
   }
   return failed ? 1 : 0;
 }
@@ -215,6 +215,6 @@ async function runWatch(cwd, flags) {
       if (ev.type === 'error') err(`${c.dim(t)} snapshot failed: ${ev.error.message}`);
     },
   });
-  out(`\nStopped. Recorded ${turns} turn(s). See them with: npx agent-ctrlz list`);
+  out(`\nStopped. Recorded ${turns} turn(s). See them with: npx scratch-that list`);
   return 0;
 }

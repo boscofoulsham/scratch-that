@@ -1,6 +1,6 @@
 // Independent review, round 2: new variants of every round-1 high/medium fix.
 // Rule under test: undo / redo / restore must never permanently lose user work.
-// Tests named "R2-..." that fail show open findings (see agent-ctrlz.review2.md).
+// Tests named "R2-..." were written for the round-2 review findings; all pass now.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -356,7 +356,7 @@ test('R2-M1: after Ctrl+C in the middle of applying an undo, `redo` (the adverti
     for (let i = 0; i < 8000; i++) write(dir, `gen/f${i}.txt`, `c${i}\n`);
   });
   const before = tree(dir);
-  const sd = path.join(dir, '.git/agent-ctrlz');
+  const sd = path.join(dir, '.git/scratch-that');
   const p = spawn(process.execPath, [CLI, 'undo', '--yes'], { cwd: dir, stdio: 'ignore' });
   await new Promise((resolve) => {
     const iv = setInterval(() => {

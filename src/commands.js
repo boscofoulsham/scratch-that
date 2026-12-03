@@ -54,8 +54,8 @@ function describeTurn(t) {
 }
 
 const NO_TURNS =
-  'No checkpoints yet. One is saved each time your agent gets a prompt (after `npx agent-ctrlz init`),\n' +
-  'or whenever files change while `npx agent-ctrlz watch` is running.';
+  'No checkpoints yet. One is saved each time your agent gets a prompt (after `npx scratch-that init`),\n' +
+  'or whenever files change while `npx scratch-that watch` is running.';
 
 // ---------------------------------------------------------------- list
 
@@ -77,7 +77,7 @@ export function cmdList({ cwd, all = false, limit = 20 }) {
       ]);
     }
     out(table(rows));
-    out(c.dim(`\nRestore any of these with: npx agent-ctrlz restore <id>`));
+    out(c.dim(`\nRestore any of these with: npx scratch-that restore <id>`));
     return 0;
   }
   if (!turns.length) {
@@ -101,10 +101,10 @@ export function cmdList({ cwd, all = false, limit = 20 }) {
   if (pos) {
     const back = pos.targetSeq != null ? turnsBackOf(turns, pos.targetSeq) : 0;
     if (back) {
-      out(`\n${c.cyan('Working tree is at the state before turn #' + back)} (after an undo). \`npx agent-ctrlz redo\` puts it back.`);
+      out(`\n${c.cyan('Working tree is at the state before turn #' + back)} (after an undo). \`npx scratch-that redo\` puts it back.`);
     }
   }
-  out(c.dim('\nnpx agent-ctrlz undo [n] | diff <n> | redo'));
+  out(c.dim('\nnpx scratch-that undo [n] | diff <n> | redo'));
   return 0;
 }
 
@@ -180,7 +180,7 @@ function acquireLock(repo) {
     }
     if (!lockIsStale(seen, file)) {
       throw new Error(
-        `another agent-ctrlz undo/redo/restore is running in this work tree.\n` +
+        `another scratch-that undo/redo/restore is running in this work tree.\n` +
           `If you're sure none is running, delete ${file} and try again.`,
       );
     }
@@ -208,7 +208,7 @@ function acquireLock(repo) {
     }
     fs.rmSync(aside, { force: true });
   }
-  throw new Error('could not take the agent-ctrlz lock');
+  throw new Error('could not take the scratch-that lock');
 }
 
 /** Tell the user about files saved from an undo/redo/restore that was killed part way. */
@@ -219,7 +219,7 @@ function reportRecovered(found) {
     err(
       c.yellow(
         `An earlier undo/redo/restore was stopped part way. ${f.kept.length} file(s) it had moved aside ` +
-          `(e.g. ${f.kept[0]}) are saved as checkpoint ${ids}; \`npx agent-ctrlz restore ${f.checkpoints[0].seq}\` brings them back.`,
+          `(e.g. ${f.kept[0]}) are saved as checkpoint ${ids}; \`npx scratch-that restore ${f.checkpoints[0].seq}\` brings them back.`,
       ),
     );
   }
@@ -342,7 +342,7 @@ function installSignalExit() {
   signalsInstalled = true;
   for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
     process.on(sig, () => {
-      err(`\nagent-ctrlz: stopped (${sig}). Anything that was being applied finished first.`);
+      err(`\nscratch-that: stopped (${sig}). Anything that was being applied finished first.`);
       process.exit(code);
     });
   }
@@ -413,11 +413,11 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
     }
     err(c.red(`\nStopped part way: ${e.message}`));
     if (e.result) rescuedNote(e.result);
-    err(`Your files from before were saved as a checkpoint (id ${saved.seq}). Run \`npx agent-ctrlz redo\` (or \`npx agent-ctrlz restore ${saved.seq}\`) to put them back.`);
+    err(`Your files from before were saved as a checkpoint (id ${saved.seq}). Run \`npx scratch-that redo\` (or \`npx scratch-that restore ${saved.seq}\`) to put them back.`);
     throw e;
   }
 
-  // Force the written paths into agent-ctrlz's index: a file put back while
+  // Force the written paths into scratch-that's index: a file put back while
   // a .gitignore rule hides it must still be in the next snapshots.
   const written = now.changes.filter((ch) => ch.status !== 'D').map((ch) => ch.path);
   const after = snapshot(repo, { forcePaths: written });
@@ -435,9 +435,9 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
   }
   rescuedNote(result);
   if (result.checkpoints.length) {
-    out(`\nThe files as they were before this ran are saved as checkpoint ${saved.seq}; \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+    out(`\nThe files as they were before this ran are saved as checkpoint ${saved.seq}; \`npx scratch-that restore ${saved.seq}\` brings them back.`);
   } else {
-    out(`\nEvery file this changed was saved first, as checkpoint ${saved.seq}; \`npx agent-ctrlz restore ${saved.seq}\` brings them back.`);
+    out(`\nEvery file this changed was saved first, as checkpoint ${saved.seq}; \`npx scratch-that restore ${saved.seq}\` brings them back.`);
   }
   if (doneMessage) out(doneMessage);
   return result.skipped.length ? 1 : 0;
@@ -451,7 +451,7 @@ function rescuedNote(result) {
     c.yellow(
       `\n${result.rescued.length} file(s) changed while this ran (${result.rescued.slice(0, 3).join(', ')}` +
         `${result.rescued.length > 3 ? ', …' : ''}). They were moved aside, not overwritten, and saved as checkpoint ${ids.join(', ')}:\n` +
-        `\`npx agent-ctrlz restore ${ids[0]}\` brings them back (with the other files as they were before this ran).`,
+        `\`npx scratch-that restore ${ids[0]}\` brings them back (with the other files as they were before this ran).`,
     ),
   );
 }
@@ -499,7 +499,7 @@ export async function cmdUndo({ cwd, n, yes = false, dryRun = false, force = fal
     force,
     flagged,
     saveKind: 'undo',
-    saveMeta: { note: `before undo to turn start ${t.start.seq}`, agent: 'agent-ctrlz' },
+    saveMeta: { note: `before undo to turn start ${t.start.seq}`, agent: 'scratch-that' },
     mutateState(s, saved) {
       if (!pos) s.stack = []; // the old redo chain no longer applies
       s.stack.push({
@@ -509,7 +509,7 @@ export async function cmdUndo({ cwd, n, yes = false, dryRun = false, force = fal
         targetTree: t.start.tree,
       });
     },
-    doneMessage: `Done. ${c.cyan('npx agent-ctrlz redo')} puts it back.`,
+    doneMessage: `Done. ${c.cyan('npx scratch-that redo')} puts it back.`,
   });
 }
 
@@ -534,7 +534,7 @@ export async function cmdRedo({ cwd, yes = false, dryRun = false, force = false 
     dryRun,
     force,
     saveKind: 'redo',
-    saveMeta: { note: `before redo of checkpoint ${top.savedSeq}`, agent: 'agent-ctrlz' },
+    saveMeta: { note: `before redo of checkpoint ${top.savedSeq}`, agent: 'scratch-that' },
     mutateState(s) {
       s.stack.pop();
     },
@@ -548,7 +548,7 @@ export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force =
   const ctx = load(cwd);
   const cp = checkpointBySeq(ctx, id);
   if (!cp) {
-    err(`No checkpoint with id ${id}. See \`npx agent-ctrlz list --all\`.`);
+    err(`No checkpoint with id ${id}. See \`npx scratch-that list --all\`.`);
     return 1;
   }
   const pos = currentPosition(ctx.state, ctx.currentTree);
@@ -559,7 +559,7 @@ export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force =
     dryRun,
     force,
     saveKind: 'restore',
-    saveMeta: { note: `before restore of checkpoint ${cp.seq}`, agent: 'agent-ctrlz' },
+    saveMeta: { note: `before restore of checkpoint ${cp.seq}`, agent: 'scratch-that' },
     mutateState(s, saved) {
       if (!pos) s.stack = [];
       s.stack.push({
@@ -569,7 +569,7 @@ export async function cmdRestore({ cwd, id, yes = false, dryRun = false, force =
         targetTree: cp.tree,
       });
     },
-    doneMessage: `Done. ${c.cyan('npx agent-ctrlz redo')} puts it back.`,
+    doneMessage: `Done. ${c.cyan('npx scratch-that redo')} puts it back.`,
   });
 }
 

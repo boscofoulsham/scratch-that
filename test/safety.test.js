@@ -123,7 +123,7 @@ test('a second undo/redo while one is running is refused', T, async () => {
   fs.mkdirSync(repo.stateDir, { recursive: true });
   // A live holder (this very process) blocks; see the next test for a dead one.
   fs.writeFileSync(path.join(repo.stateDir, 'apply.lock'), JSON.stringify({ pid: process.pid, time: Date.now() }));
-  await assert.rejects(() => quiet(() => cmdUndo({ cwd: dir, yes: true })), /another agent-ctrlz/);
+  await assert.rejects(() => quiet(() => cmdUndo({ cwd: dir, yes: true })), /another scratch-that/);
   assert.equal(read(dir, 'x.txt'), 'x\n');
   fs.rmSync(path.join(repo.stateDir, 'apply.lock'));
   assert.equal((await quiet(() => cmdUndo({ cwd: dir, yes: true }))).code, 0);
@@ -145,7 +145,7 @@ test('hook exits 1 with a short message (never 2) when the checkpoint fails', { 
   });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, '');
-  assert.match(r.stderr, /^agent-ctrlz: checkpoint failed: .*disk full/);
+  assert.match(r.stderr, /^scratch-that: checkpoint failed: .*disk full/);
   assert.equal(r.stderr.trim().split('\n').length, 1);
 });
 
@@ -155,14 +155,14 @@ test('init: local settings kept out of git, backups inside .git, --remove delete
   process.env.HOME = home;
   try {
     const dir = makeRepo();
-    const [a] = installHooks({ cwd: dir, agents: ['claude'], command: 'agent-ctrlz' });
+    const [a] = installHooks({ cwd: dir, agents: ['claude'], command: 'scratch-that' });
     assert.equal(a.excluded, true);
     assert.match(read(dir, '.git/info/exclude'), /^\/\.claude\/settings\.local\.json$/m);
     assert.equal(g(dir, 'status', '--porcelain', '--untracked-files=all').trim(), '');
-    const [b] = installHooks({ cwd: dir, agents: ['claude'], remove: true, command: 'agent-ctrlz' });
+    const [b] = installHooks({ cwd: dir, agents: ['claude'], remove: true, command: 'scratch-that' });
     assert.equal(b.deletedFile, true);
     assert.equal(exists(dir, '.claude/settings.local.json'), false);
-    assert.ok(b.backup.startsWith(path.join(dir, '.git', 'agent-ctrlz', 'backups')));
+    assert.ok(b.backup.startsWith(path.join(dir, '.git', 'scratch-that', 'backups')));
     assert.ok(fs.existsSync(b.backup));
   } finally {
     process.env.HOME = saved;
@@ -193,7 +193,7 @@ test('the hook command written by init works when the package lives under a path
   fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(odd, 'package.json'));
   const home = tmpDir();
   const dir = makeRepo();
-  const init = spawnSync(process.execPath, [path.join(odd, 'bin', 'agent-ctrlz.js'), 'init', '--agent', 'claude'], {
+  const init = spawnSync(process.execPath, [path.join(odd, 'bin', 'scratch-that.js'), 'init', '--agent', 'claude'], {
     cwd: dir,
     encoding: 'utf8',
     env: { ...process.env, HOME: home },
@@ -271,9 +271,9 @@ test('hook does not hang when the agent never closes stdin', { ...T, skip: proce
   const { spawn } = await import('node:child_process');
   const started = Date.now();
   const code = await new Promise((resolve) => {
-    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'hook', 'claude'], {
+    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'scratch-that.js'), 'hook', 'claude'], {
       cwd: dir,
-      env: { ...process.env, AGENT_CTRLZ_STDIN_TIMEOUT_MS: '500' },
+      env: { ...process.env, SCRATCH_THAT_STDIN_TIMEOUT_MS: '500' },
     });
     p.stdin.write(JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', prompt: 'open pipe' }));
     // never call p.stdin.end()
@@ -347,9 +347,9 @@ test('hook reports a payload that never completes (exit 1, one stderr line)', { 
   const dir = makeRepo();
   const { spawn } = await import('node:child_process');
   const res = await new Promise((resolve) => {
-    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'hook', 'claude'], {
+    const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'scratch-that.js'), 'hook', 'claude'], {
       cwd: dir,
-      env: { ...process.env, AGENT_CTRLZ_STDIN_TIMEOUT_MS: '300' },
+      env: { ...process.env, SCRATCH_THAT_STDIN_TIMEOUT_MS: '300' },
     });
     let errOut = '';
     p.stderr.on('data', (d) => (errOut += d));
@@ -364,7 +364,7 @@ test('hook reports a payload that never completes (exit 1, one stderr line)', { 
 test('list | head does not crash with EPIPE', { ...T, skip: process.platform === 'win32' }, () => {
   const dir = makeRepo();
   for (let i = 0; i < 40; i++) turn(dir, `turn ${i}`, () => write(dir, 'n.txt', `${i}\n`));
-  const r = spawnSync('sh', ['-c', `"${process.execPath}" "${path.join(ROOT, 'bin', 'agent-ctrlz.js')}" list --limit 40 | head -1`], {
+  const r = spawnSync('sh', ['-c', `"${process.execPath}" "${path.join(ROOT, 'bin', 'scratch-that.js')}" list --limit 40 | head -1`], {
     cwd: dir,
     encoding: 'utf8',
   });
@@ -433,8 +433,8 @@ test('Ctrl+C from the terminal (whole process group) during apply: the step fini
     write(dir, 'src/app.js', 'agent\n');
   });
   const after = tree(dir);
-  const sd = path.join(dir, '.git', 'agent-ctrlz');
-  const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'undo', '--yes'], {
+  const sd = path.join(dir, '.git', 'scratch-that');
+  const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'scratch-that.js'), 'undo', '--yes'], {
     cwd: dir,
     stdio: 'ignore',
     detached: true, // own process group, like a terminal job

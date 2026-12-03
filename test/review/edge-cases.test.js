@@ -213,7 +213,7 @@ test('review: 24 concurrent hook processes all get distinct checkpoints and noth
   assert.equal(new Set(cps.map((c) => c.seq)).size, 24);
   assert.equal(new Set(cps.map((c) => c.tree)).size, 1);
   g(dir, 'fsck', '--no-progress');
-  const leftovers = fs.readdirSync(path.join(dir, '.git', 'agent-ctrlz')).filter((f) => f.startsWith('index.'));
+  const leftovers = fs.readdirSync(path.join(dir, '.git', 'scratch-that')).filter((f) => f.startsWith('index.'));
   assert.deepEqual(leftovers, [], 'temporary index files left behind');
 });
 

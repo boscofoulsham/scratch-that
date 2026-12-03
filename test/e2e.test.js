@@ -25,7 +25,7 @@ const payload = (name, cwd, prompt = '') =>
   fixture(name, { __CWD__: JSON.stringify(cwd).slice(1, -1), __PROMPT__: JSON.stringify(prompt).slice(1, -1) });
 
 test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo via CLI', { timeout: 60000 }, () => {
-  const home = tmpDir('agent-ctrlz-home-');
+  const home = tmpDir('scratch-that-home-');
   const env = { HOME: home, USERPROFILE: home };
   const dir = makeRepo();
   write(dir, 'notes.txt', 'untracked notes\n');
@@ -38,7 +38,7 @@ test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo v
   const settings = JSON.parse(fs.readFileSync(path.join(dir, '.claude', 'settings.local.json'), 'utf8'));
   const startCmd = settings.hooks.UserPromptSubmit[0].hooks[0].command;
   const stopCmd = settings.hooks.Stop[0].hooks[0].command;
-  assert.match(startCmd, /agent-ctrlz.* hook claude$/);
+  assert.match(startCmd, /scratch-that.* hook claude$/);
 
   const snapshotAfterInit = tree(dir); // includes the new .claude/settings.local.json
 
@@ -101,7 +101,7 @@ test('e2e: Claude Code hooks installed by init checkpoint each turn; undo/redo v
 });
 
 test('e2e: Codex and Gemini hook commands', { timeout: 60000 }, () => {
-  const home = tmpDir('agent-ctrlz-home-');
+  const home = tmpDir('scratch-that-home-');
   const env = { HOME: home, USERPROFILE: home };
   const dir = makeRepo();
   assert.equal(cli(['init', '--agent', 'codex,gemini'], { cwd: dir, env }).code, 0);

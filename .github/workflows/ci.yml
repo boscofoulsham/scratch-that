@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: [18, 20, 22]
+        node: [22, 24]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,5 +23,5 @@ jobs:
         run: |
           npm pack
           mkdir -p /tmp/smoke && cd /tmp/smoke && git init -q
-          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz)" agent-ctrlz --version
-          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/agent-ctrlz-*.tgz)" agent-ctrlz list
+          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/scratch-that-*.tgz)" scratch-that --version
+          npx --yes --package="$(ls "$GITHUB_WORKSPACE"/scratch-that-*.tgz)" scratch-that list

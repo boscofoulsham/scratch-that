@@ -38,7 +38,7 @@ export function hookStdout(agent) {
  * Throws on unexpected errors (the CLI wrapper swallows them).
  */
 export function handleHook(agent, payload, env = process.env) {
-  if (env.AGENT_CTRLZ_DISABLE) return null;
+  if (env.SCRATCH_THAT_DISABLE) return null;
   const event = payload.hook_event_name;
   let kind = null;
   if (START_EVENTS.has(event)) kind = 'turn-start';
@@ -83,7 +83,7 @@ export function logError(repo, e) {
  * may not have the payload in it yet, so a synchronous read can fail with
  * EAGAIN. Read asynchronously to EOF instead, with a generous timeout.
  */
-export function readStdin(timeoutMs = Number(process.env.AGENT_CTRLZ_STDIN_TIMEOUT_MS) || 10000) {
+export function readStdin(timeoutMs = Number(process.env.SCRATCH_THAT_STDIN_TIMEOUT_MS) || 10000) {
   if (process.stdin.isTTY) return Promise.resolve({ text: '', timedOut: false });
   return new Promise((resolve) => {
     const chunks = [];
@@ -123,7 +123,7 @@ export async function runHookCli(agent) {
     // The agent never finished sending the event: we can't know the folder
     // or event for sure, so no checkpoint. Say so instead of exiting quietly.
     const msg = `no complete hook payload within the stdin timeout (${raw.length} bytes read); no checkpoint written`;
-    process.stderr.write(`agent-ctrlz: ${msg}\n`);
+    process.stderr.write(`scratch-that: ${msg}\n`);
     logUnreadable(raw, new Error(msg));
     process.stdout.write(hookStdout(agent));
     return 1;
@@ -133,14 +133,14 @@ export async function runHookCli(agent) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
   } catch (e) {
     payload = {};
-    process.stderr.write(`agent-ctrlz: could not read hook payload: ${oneLineMsg(e)}\n`);
+    process.stderr.write(`scratch-that: could not read hook payload: ${oneLineMsg(e)}\n`);
     logUnreadable(raw, e);
   }
   let code = 0;
   try {
     handleHook(agent, payload);
   } catch (e) {
-    process.stderr.write(`agent-ctrlz: checkpoint failed: ${oneLineMsg(e)}\n`);
+    process.stderr.write(`scratch-that: checkpoint failed: ${oneLineMsg(e)}\n`);
     code = 1;
   }
   process.stdout.write(hookStdout(agent));

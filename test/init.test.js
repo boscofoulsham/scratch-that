@@ -5,10 +5,10 @@ import path from 'node:path';
 import { makeRepo, tmpDir, fixture, write } from './helpers.js';
 import { mergeHooks, installHooks, isOurHook } from '../src/init.js';
 
-const CMD = 'node "/opt/agent-ctrlz/bin/agent-ctrlz.js"';
+const CMD = 'node "/opt/scratch-that/bin/scratch-that.js"';
 
 function withHome(fn) {
-  const home = tmpDir('agent-ctrlz-home-');
+  const home = tmpDir('scratch-that-home-');
   const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CODEX_HOME: process.env.CODEX_HOME };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -89,7 +89,7 @@ test('init --global writes user-level files for all three agents', () => {
     const gemini = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8'));
     assert.deepEqual(gemini.hooks.BeforeAgent[0], {
       matcher: '*',
-      hooks: [{ type: 'command', name: 'agent-ctrlz', command: `${CMD} hook gemini`, timeout: 30000 }],
+      hooks: [{ type: 'command', name: 'scratch-that', command: `${CMD} hook gemini`, timeout: 30000 }],
     });
     assert.ok(gemini.hooks.AfterAgent);
   });
@@ -134,4 +134,17 @@ test('project init outside a git repo is refused', () => {
   withHome(() => {
     assert.throws(() => installHooks({ cwd: tmpDir(), agents: ['claude'], command: CMD }), /not inside a git repository/);
   });
+});
+
+test('hooks written under the old name (agent-ctrlz) are replaced by init and removed by --remove', () => {
+  const old = { type: 'command', command: "node '/opt/agent-ctrlz/bin/agent-ctrlz.js' hook claude", timeout: 30 };
+  const settings = { hooks: { UserPromptSubmit: [{ hooks: [old] }], Stop: [{ hooks: [old] }] } };
+  const events = {
+    UserPromptSubmit: { hooks: [{ type: 'command', command: `${CMD} hook claude`, timeout: 30 }] },
+    Stop: { hooks: [{ type: 'command', command: `${CMD} hook claude`, timeout: 30 }] },
+  };
+  const next = mergeHooks(settings, events);
+  assert.deepEqual(next.hooks.UserPromptSubmit, [events.UserPromptSubmit]);
+  assert.deepEqual(next.hooks.Stop, [events.Stop]);
+  assert.deepEqual(mergeHooks(settings, events, true), {});
 });

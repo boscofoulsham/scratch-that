@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { git, gitRaw, gitAtLeast, RAW_CONFIG } from './git.js';
 
-export const REF_ROOT = 'refs/agent-ctrlz';
+export const REF_ROOT = 'refs/scratch-that';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321';
 
@@ -104,7 +104,8 @@ export function findRepo(dir) {
   // or with another worktree whose name differs only by punctuation. The
   // worktree id (the folder name under .git/worktrees) survives `git worktree move`.
   const isLinked = path.resolve(gitDir) !== path.resolve(commonDir);
-  const stateDir = path.join(gitDir, 'agent-ctrlz');
+  const stateDir = path.join(gitDir, 'scratch-that');
+  migrateLegacy(top, gitDir, stateDir);
   let key = 'main';
   if (isLinked) {
     // The worktree id is reused if a worktree is removed and re-added under
@@ -132,11 +133,38 @@ export function openRepo(dir) {
   if (!repo) {
     throw new NotARepoError(
       `${dir} is not inside a git repository.\n` +
-        'agent-ctrlz stores checkpoints as git objects, so it needs a git repo.\n' +
+        'scratch-that stores checkpoints as git objects, so it needs a git repo.\n' +
         'Run `git init` here first (you do not need to commit anything).',
     );
   }
   return repo;
+}
+
+// scratch-that was called agent-ctrlz before its first release. Data from
+// that name is moved over the first time a repo is opened.
+const LEGACY = 'agent-ctrlz';
+
+function migrateLegacy(top, gitDir, stateDir) {
+  const old = path.join(gitDir, LEGACY);
+  if (!fs.existsSync(old)) return;
+  // Checkpoint refs: refs/agent-ctrlz/* -> refs/scratch-that/*, in one
+  // transaction (update-ref --stdin applies all or nothing).
+  const r = gitRaw(['for-each-ref', '--format=%(objectname) %(refname)', `refs/${LEGACY}/`], { cwd: top });
+  let input = '';
+  for (const line of (r.status === 0 ? r.stdout : '').split('\n')) {
+    const sp = line.indexOf(' ');
+    if (sp < 0) continue;
+    const [sha, ref] = [line.slice(0, sp), line.slice(sp + 1)];
+    input += `create ${REF_ROOT}/${ref.slice(`refs/${LEGACY}/`.length)} ${sha}\ndelete ${ref} ${sha}\n`;
+  }
+  if (input) gitRaw(['update-ref', '--stdin'], { cwd: top, input });
+  // State (redo stack, private index, worktree id, backups).
+  try {
+    if (!fs.existsSync(stateDir)) fs.renameSync(old, stateDir);
+    else fs.renameSync(old, path.join(stateDir, `legacy-${LEGACY}`));
+  } catch {
+    /* another process moved it first */
+  }
 }
 
 function worktreeInstanceId(stateDir) {
@@ -241,8 +269,8 @@ function isFileOrLink(abs) {
  * tracked in the user's index, even if it is ignored now, PLUS `forcePaths`.
  * So a .gitignore change can never make a file drop out of the snapshots.
  *
- * How: a private index (GIT_INDEX_FILE) that agent-ctrlz keeps across runs in
- * .git/agent-ctrlz/, so the user's index, HEAD and branches are never touched,
+ * How: a private index (GIT_INDEX_FILE) that scratch-that keeps across runs in
+ * .git/scratch-that/, so the user's index, HEAD and branches are never touched,
  * stat data from earlier runs keeps this fast, and the user's
  * assume-unchanged / skip-worktree flags don't hide files. File bytes are
  * stored raw (see RAW_CONFIG).
@@ -408,7 +436,7 @@ export function createCheckpoint(repo, meta, snap = snapshot(repo)) {
   if (typeof record.prompt === 'string' && record.prompt.length > MAX_PROMPT) {
     record.prompt = `${record.prompt.slice(0, MAX_PROMPT)}…`;
   }
-  const subject = `agent-ctrlz ${record.kind}${record.agent ? ` (${record.agent})` : ''}`;
+  const subject = `scratch-that ${record.kind}${record.agent ? ` (${record.agent})` : ''}`;
   const message = `${subject}\n\n${JSON.stringify(record)}\n`;
   // No parent: each checkpoint stands alone, so pruning a ref really frees it.
   const commit = git(['commit-tree', '--no-gpg-sign', tree], {

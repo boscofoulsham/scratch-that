@@ -1,7 +1,7 @@
 // Independent review, round 3: new variants of the round-2 fixes, the final
 // byte check (verifyRecoverable), false refusals in normal use.
 // Rule under test: undo / redo / restore must never permanently lose user work.
-// Tests named "R3-..." that fail show open findings (see agent-ctrlz.review3.md).
+// Tests named "R3-..." were written for the round-3 review findings; all pass now.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -269,7 +269,7 @@ test('R3 / R2-M1 variant: SIGKILL in the middle of the deletes, then redo right 
     write(dir, 'src/app.js', 'agent\n');
   });
   const after = fingerprint(dir);
-  const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'agent-ctrlz.js'), 'undo', '--yes'], {
+  const p = spawn(process.execPath, [path.join(ROOT, 'bin', 'scratch-that.js'), 'undo', '--yes'], {
     cwd: dir,
     stdio: 'ignore',
     detached: true,
@@ -341,7 +341,7 @@ test('R3 / R2-M1 variant: a lock held by a live process with the same start time
     );
     const r = cli(['undo', '--yes'], { cwd: dir });
     assert.equal(r.code, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /another agent-ctrlz undo\/redo\/restore is running/);
+    assert.match(r.stderr, /another scratch-that undo\/redo\/restore is running/);
     assert.match(r.stderr, /delete .*apply\.lock/);
     assert.equal(read(dir, 'x.txt'), 'x\n');
   } finally {

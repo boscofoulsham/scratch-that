@@ -13,10 +13,10 @@ export class GitError extends Error {
 // Fixed identity for snapshot commits, so they work even when the user has no
 // user.name / user.email configured, and never look like the user's own commits.
 const IDENTITY = {
-  GIT_AUTHOR_NAME: 'agent-ctrlz',
-  GIT_AUTHOR_EMAIL: 'agent-ctrlz@localhost',
-  GIT_COMMITTER_NAME: 'agent-ctrlz',
-  GIT_COMMITTER_EMAIL: 'agent-ctrlz@localhost',
+  GIT_AUTHOR_NAME: 'scratch-that',
+  GIT_AUTHOR_EMAIL: 'scratch-that@localhost',
+  GIT_COMMITTER_NAME: 'scratch-that',
+  GIT_COMMITTER_EMAIL: 'scratch-that@localhost',
 };
 
 function baseEnv(extra) {
@@ -69,7 +69,7 @@ export function gitRaw(args, opts = {}) {
   });
   if (result.error) {
     if (result.error.code === 'ENOENT') {
-      throw new Error('git was not found on PATH. agent-ctrlz needs git installed.');
+      throw new Error('git was not found on PATH. scratch-that needs git installed.');
     }
     throw result.error;
   }
@@ -97,7 +97,7 @@ export function git(args, opts = {}) {
   });
   if (result.error) {
     if (result.error.code === 'ENOENT') {
-      throw new Error('git was not found on PATH. agent-ctrlz needs git installed.');
+      throw new Error('git was not found on PATH. scratch-that needs git installed.');
     }
     throw result.error;
   }

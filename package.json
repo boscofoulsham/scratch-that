@@ -1,10 +1,10 @@
 {
-  "name": "agent-ctrlz",
+  "name": "scratch-that",
   "version": "0.1.0",
   "description": "Automatic checkpoints of your working tree on every coding-agent turn, and a one-command undo.",
   "type": "module",
   "bin": {
-    "agent-ctrlz": "bin/agent-ctrlz.js"
+    "scratch-that": "bin/scratch-that.js"
   },
   "files": [
     "bin/",
@@ -16,15 +16,15 @@
     "test": "node --test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/boscofoulsham/agent-ctrlz.git"
+    "url": "git+https://github.com/boscofoulsham/scratch-that.git"
   },
-  "homepage": "https://github.com/boscofoulsham/agent-ctrlz#readme",
+  "homepage": "https://github.com/boscofoulsham/scratch-that#readme",
   "bugs": {
-    "url": "https://github.com/boscofoulsham/agent-ctrlz/issues"
+    "url": "https://github.com/boscofoulsham/scratch-that/issues"
   },
   "keywords": [
     "undo",
