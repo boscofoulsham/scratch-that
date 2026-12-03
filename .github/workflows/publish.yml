@@ -1,0 +1,28 @@
+name: publish
+
+# Run by hand from the Actions tab (or `gh workflow run publish.yml`) on launch day.
+# First release: uses the NPM_TOKEN repository secret (a short-lived granular token
+# Bosco creates himself). After that, switch the package to npm trusted publishing
+# (OIDC) on npmjs.com and delete the token: this workflow already has id-token: write.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - run: npm test
+      # Stages the release; Bosco approves it with 2FA on npmjs.com > Staged Packages.
+      - run: npm stage publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
