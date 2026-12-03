@@ -105,7 +105,7 @@ export function findRepo(dir) {
   // worktree id (the folder name under .git/worktrees) survives `git worktree move`.
   const isLinked = path.resolve(gitDir) !== path.resolve(commonDir);
   const stateDir = path.join(gitDir, 'scratch-that');
-  migrateLegacy(top, gitDir, stateDir);
+  migrateLegacy(top, gitDir, stateDir, isLinked ? sanitize(path.basename(gitDir)) : null);
   let key = 'main';
   if (isLinked) {
     // The worktree id is reused if a worktree is removed and re-added under
@@ -144,24 +144,140 @@ export function openRepo(dir) {
 // that name is moved over the first time a repo is opened.
 const LEGACY = 'agent-ctrlz';
 
-function migrateLegacy(top, gitDir, stateDir) {
+/** refname -> object id for every ref under `prefix`. */
+function refsUnder(top, prefix) {
+  const r = gitRaw(['for-each-ref', '--format=%(objectname) %(refname)', prefix], { cwd: top });
+  if (r.status !== 0) return null;
+  const m = new Map();
+  for (const line of r.stdout.split('\n')) {
+    const sp = line.indexOf(' ');
+    if (sp > 0) m.set(line.slice(sp + 1), line.slice(0, sp));
+  }
+  return m;
+}
+
+/**
+ * Move every ref under `from` to `to` (both end in '/') in one update-ref
+ * transaction, which applies all or nothing and whose status is checked.
+ * Checkpoint numbers are kept unless one is already taken under `to` (both
+ * names wrote checkpoints): then all the moved ones are numbered after the
+ * newest one already there, in their old order, so none is dropped or
+ * overwritten. Retried if another process changed the refs meanwhile.
+ * Returns { ok, seqMap: Map(oldSeq -> newSeq) }.
+ */
+function moveRefs(top, from, to) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const old = refsUnder(top, from);
+    const have = refsUnder(top, to);
+    if (!old || !have) return { ok: false, seqMap: new Map() };
+    if (!old.size) return { ok: true, seqMap: new Map() };
+    const numbered = [];
+    const named = [];
+    for (const [ref, sha] of old) {
+      const tail = ref.slice(from.length);
+      const seq = parseSeq(ref, from);
+      if (seq !== null && !tail.includes('/')) numbered.push({ ref, sha, seq });
+      else named.push({ ref, sha, tail });
+    }
+    numbered.sort((a, b) => a.seq - b.seq);
+    let max = 0;
+    for (const ref of have.keys()) {
+      const seq = parseSeq(ref, to);
+      if (seq !== null && seq > max) max = seq;
+    }
+    const clash = numbered.some((x) => have.has(`${to}${String(x.seq).padStart(8, '0')}`));
+    const seqMap = new Map();
+    let input = '';
+    numbered.forEach((x, i) => {
+      const seq = clash ? max + i + 1 : x.seq;
+      seqMap.set(x.seq, seq);
+      input += `create ${to}${String(seq).padStart(8, '0')} ${x.sha}\ndelete ${x.ref} ${x.sha}\n`;
+    });
+    for (const x of named) {
+      let name = `${to}${x.tail}`;
+      for (let k = 1; have.has(name); k++) name = `${to}${x.tail}-${LEGACY}-${k}`;
+      input += `create ${name} ${x.sha}\ndelete ${x.ref} ${x.sha}\n`;
+    }
+    const r = gitRaw(['update-ref', '--stdin'], { cwd: top, input });
+    if (r.status === 0) return { ok: true, seqMap };
+    // Another process moved them, or made a checkpoint with a number planned
+    // here: look again.
+  }
+  return { ok: false, seqMap: new Map() };
+}
+
+function readWorktreeId(dir) {
+  try {
+    const id = fs.readFileSync(path.join(dir, 'worktree-id'), 'utf8').trim();
+    return /^[0-9a-f]{12}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Renumber the redo stack of a state.json whose checkpoints were renumbered. */
+function renumberState(file, seqMap) {
+  if (!seqMap.size || [...seqMap].every(([a, b]) => a === b)) return;
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const fix = (v) => (seqMap.has(v) ? seqMap.get(v) : v);
+    for (const e of Array.isArray(s.stack) ? s.stack : []) {
+      e.savedSeq = fix(e.savedSeq);
+      e.targetSeq = fix(e.targetSeq);
+    }
+    fs.writeFileSync(file, `${JSON.stringify(s, null, 2)}\n`);
+  } catch {
+    /* no state, or unreadable: nothing to renumber */
+  }
+}
+
+/**
+ * refs/agent-ctrlz/* -> refs/scratch-that/*, then .git/agent-ctrlz ->
+ * .git/scratch-that. The folder is moved only once every ref is moved, so if
+ * moving the refs fails, all of this runs again the next time.
+ * `linkedId`: the sanitized worktree id of a linked worktree, else null.
+ */
+function migrateLegacy(top, gitDir, stateDir, linkedId) {
   const old = path.join(gitDir, LEGACY);
   if (!fs.existsSync(old)) return;
-  // Checkpoint refs: refs/agent-ctrlz/* -> refs/scratch-that/*, in one
-  // transaction (update-ref --stdin applies all or nothing).
-  const r = gitRaw(['for-each-ref', '--format=%(objectname) %(refname)', `refs/${LEGACY}/`], { cwd: top });
-  let input = '';
-  for (const line of (r.status === 0 ? r.stdout : '').split('\n')) {
-    const sp = line.indexOf(' ');
-    if (sp < 0) continue;
-    const [sha, ref] = [line.slice(0, sp), line.slice(sp + 1)];
-    input += `create ${REF_ROOT}/${ref.slice(`refs/${LEGACY}/`.length)} ${sha}\ndelete ${ref} ${sha}\n`;
+  const all = refsUnder(top, `refs/${LEGACY}/`);
+  if (!all) return;
+  // One move per namespace (main, and one per linked worktree).
+  const spaces = new Set();
+  let ok = true;
+  for (const ref of all.keys()) {
+    const rest = ref.slice(`refs/${LEGACY}/`.length);
+    spaces.add(rest.includes('/') ? `${rest.slice(0, rest.indexOf('/'))}/` : '');
   }
-  if (input) gitRaw(['update-ref', '--stdin'], { cwd: top, input });
-  // State (redo stack, private index, worktree id, backups).
+  const maps = new Map();
+  for (const ns of spaces) {
+    const m = moveRefs(top, `refs/${LEGACY}/${ns}`, `${REF_ROOT}/${ns}`);
+    ok = ok && m.ok;
+    maps.set(ns, m.seqMap);
+  }
+  if (!ok) return;
+  const oldId = readWorktreeId(old);
+  const myMap = maps.get(linkedId ? `wt-${linkedId}-${oldId}/` : 'main/') || new Map();
+  if (fs.existsSync(stateDir)) {
+    // Both names have state here. The new one wins; a linked worktree whose
+    // old id differs gets its old checkpoints moved under its current id.
+    const newId = readWorktreeId(stateDir);
+    if (linkedId && oldId && newId && oldId !== newId) {
+      const m = moveRefs(top, `${REF_ROOT}/wt-${linkedId}-${oldId}/`, `${REF_ROOT}/wt-${linkedId}-${newId}/`);
+      if (!m.ok) return;
+    }
+    let dest = path.join(stateDir, `legacy-${LEGACY}`);
+    for (let k = 1; fs.existsSync(dest); k++) dest = path.join(stateDir, `legacy-${LEGACY}-${k}`);
+    try {
+      fs.renameSync(old, dest);
+    } catch {
+      /* another process moved it first */
+    }
+    return;
+  }
+  renumberState(path.join(old, 'state.json'), myMap);
   try {
-    if (!fs.existsSync(stateDir)) fs.renameSync(old, stateDir);
-    else fs.renameSync(old, path.join(stateDir, `legacy-${LEGACY}`));
+    fs.renameSync(old, stateDir);
   } catch {
     /* another process moved it first */
   }

@@ -641,7 +641,7 @@ test('R4: eight hooks migrating at the same moment keep every checkpoint exactly
   assert.equal(g(dir, 'for-each-ref', 'refs/agent-ctrlz/'), '', 'old refs left behind');
 });
 
-test('R4-L2: checkpoints under the old name are not orphaned when new-name refs already exist', { ...T, todo: 'R4-L2: update-ref fails on the clash, its result is ignored, the old folder is moved anyway, so the old refs are never migrated or shown' }, () => {
+test('R4-L2: checkpoints under the old name are not orphaned when new-name refs already exist', T, () => {
   const dir = makeRepo();
   turn(dir, 'new-name turn', () => write(dir, 'n.txt', 'n\n'));
   // A copy of the tool still running under the old name wrote its own checkpoint 1.

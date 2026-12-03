@@ -526,7 +526,9 @@ export async function cmdRedo({ cwd, yes = false, dryRun = false, force = false 
   if (top.targetTree !== currentTree) {
     out(c.yellow('Files changed since the undo. They are saved as a checkpoint before redo runs.'));
   }
-  const target = checkpointBySeq(ctx, top.savedSeq) || { tree: top.savedTree };
+  // The tree is what counts; the number is only used if it still names that tree.
+  const cp = checkpointBySeq(ctx, top.savedSeq);
+  const target = cp && cp.tree === top.savedTree ? cp : { tree: top.savedTree };
   return applyPlan(ctx, {
     target,
     title: 'Redo: put back the state from before the last undo',
