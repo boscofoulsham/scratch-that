@@ -4,7 +4,8 @@
 // every step of the apply, SIGKILL during the undo and again during the
 // clean-up that follows it, symlinks, case-only renames, the agent-ctrlz ->
 // scratch-that data migration, the stale-lock takeover, global attributes.
-// Tests marked `todo` document open LOW findings (see scratch-that.review4.md).
+// The R4-L1, L2, L3 and L3b tests were `todo` for open LOW findings (see
+// scratch-that.review4.md); they pass since the round-4 fixes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
