@@ -4,6 +4,8 @@ Saves your working tree before every coding-agent turn, so `npx scratch-that und
 
 Coding agents edit lots of files per turn, and when a turn goes wrong there often isn't a clean way back. Codex users are asking for `/undo` to come back ([openai/codex#9203](https://github.com/openai/codex/issues/9203)) and for a rewind that also reverts code edits ([openai/codex#11626](https://github.com/openai/codex/issues/11626)). Claude Code has `/rewind`, but it misses files changed through Bash ([anthropics/claude-code#87575](https://github.com/anthropics/claude-code/issues/87575)). scratch-that snapshots the whole working tree, whatever the agent used to edit it, and works with Claude Code, Codex CLI and Gemini CLI. For any other agent, `watch` mode needs no hooks.
 
+**Want to try it?** Follow the [Quick start](#quick-start-about-3-minutes).
+
 <!-- demo.gif: record with vhs demo.tape -->
 
 ```text
@@ -33,25 +35,107 @@ Every file this changed was saved first, as checkpoint 5; `npx scratch-that rest
 Done. npx scratch-that redo puts it back.
 ```
 
-## Quickstart
+## Quick start (about 3 minutes)
 
-In any git repo (it doesn't need any commits), with Node 22 or later:
+You need:
+
+- [Node.js](https://nodejs.org/) 22 or later
+- [git](https://git-scm.com/downloads) 2.26 or later
+- A coding agent: [Claude Code](https://code.claude.com/docs/en/overview), Codex CLI or Gemini CLI. No API key is needed for scratch-that itself.
+
+### 1. Check your tools
 
 ```sh
-npx scratch-that init     # adds hooks for the agents it finds in your home dir
+node -v    # should print v22 or higher
+git --version
 ```
 
-Use your agent as normal. Then:
+### 2. Make a practice folder
 
 ```sh
-npx scratch-that list     # turns, newest first: when, files changed, the prompt
-npx scratch-that undo     # put the files back to before the last turn (again: one more back)
-npx scratch-that undo 3   # or to before turn #3 in the list
-npx scratch-that redo     # changed your mind
-npx scratch-that diff 2   # what turn 2 changed
+mkdir scratch-demo && cd scratch-demo
+git init
+printf '# my-app\n' > README.md
 ```
 
-No hooks for your agent? Run `npx scratch-that watch` in a second terminal. It saves a checkpoint whenever files start changing.
+It must be a git repo, but it doesn't need any commits.
+
+### 3. Turn it on
+
+```sh
+npx scratch-that init --agent claude
+```
+
+Use `--agent codex` or `--agent gemini` for those agents. You should see:
+
+```text
+✓ Claude Code: added hooks to .claude/settings.local.json
+  added .claude/settings.local.json to .git/info/exclude so it stays out of commits
+```
+
+This only edits `.claude/settings.local.json` in this folder. To remove it later, run `npx scratch-that init --agent claude --remove`.
+
+### 4. Use your agent as normal
+
+Start Claude Code in the same folder:
+
+```sh
+claude
+```
+
+Give it a small job, for example: `create hello.js that prints hello, and add a line to README.md`
+
+Each prompt saves a checkpoint before the agent touches anything.
+
+### 5. Try it
+
+See the turn, then what it changed:
+
+```sh
+npx scratch-that list
+npx scratch-that diff 1 --stat
+```
+
+A real run looked like this (your prompt and files will differ):
+
+```text
+#  when    agent   files changed          prompt
+1  6s ago  claude  2 (README.md, app.js)  "add a greeting"
+
+turn #1 (9s ago, claude): "add a greeting"
+ README.md | 1 +
+ app.js    | 1 +
+ 2 files changed, 2 insertions(+)
+```
+
+Now put everything back, then change your mind:
+
+```sh
+npx scratch-that undo    # shows the plan and asks first
+npx scratch-that redo
+```
+
+In the same run, `undo` showed this plan:
+
+```text
+2 files will change:
+  restore  README.md
+  delete   app.js
+```
+
+No hooks for your agent? Run `npx scratch-that watch` in a second terminal and edit files as usual. See [Commands](#commands) for everything else.
+
+### If something goes wrong
+
+| what you see | what to do |
+| --- | --- |
+| `... is not inside a git repository.` | Run `git init` in your project folder first. |
+| `No checkpoints yet.` | Run `init` in this folder, then send your agent a prompt. Hooks start with the next prompt. |
+| `No ~/.claude, ~/.codex or ~/.gemini folder found, so setting up Claude Code.` | Not an error. Add `--agent codex` or `--agent gemini` if you use those. |
+| Codex says the hooks are not trusted | Open `/hooks` in Codex and approve the two scratch-that hooks. |
+| `undo` prints a plan and changes nothing | There is no terminal attached. Add `--yes` to apply it. |
+| `Unknown command` or `Unknown option` | Run `npx scratch-that --help` and check the spelling. |
+| Every prompt feels slow | Run `npm i -g scratch-that`, then `scratch-that init`. See [Limits](#limits). |
 
 ## Commands
 
