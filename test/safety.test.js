@@ -579,3 +579,31 @@ test('folders that cannot be written or read are refused up front, before anythi
     assert.equal(read(dir, 'data/a.txt'), 'agent\n');
   }
 });
+
+test('hook with its payload in a file (stdin redirected): stdin stays open, so git pipes never get fd 0', { ...T, skip: process.platform === 'win32' }, () => {
+  const dir = makeRepo();
+  const payload = path.join(tmpDir(), 'payload.json');
+  fs.writeFileSync(payload, JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', prompt: 'from a file' }));
+  // Reads the payload as the hook does, then checks fd 0 and runs git (which
+  // aborted on Node 24 / macOS when fd 0 had been closed by destroy()).
+  const script = path.join(tmpDir(), 'stdin-check.mjs');
+  fs.writeFileSync(
+    script,
+    `import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { readStdin } from ${JSON.stringify(new URL(`file://${path.join(ROOT, 'src', 'hook.js')}`).href)};
+const { text } = await readStdin();
+await new Promise((r) => setTimeout(r, 100));
+let fd0 = 'open';
+try { fs.fstatSync(0); } catch (e) { fd0 = e.code; }
+const g = spawnSync('git', ['--version'], { encoding: 'utf8' });
+console.log(JSON.stringify({ len: text.length, fd0, git: g.status }));
+`,
+  );
+  const r = spawnSync('sh', ['-c', `"${process.execPath}" "${script}" < "${payload}"`], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { len: fs.statSync(payload).size, fd0: 'open', git: 0 });
+  const h = spawnSync('sh', ['-c', `"${process.execPath}" "${path.join(ROOT, 'bin', 'scratch-that.js')}" hook claude < "${payload}"`], { cwd: dir, encoding: 'utf8' });
+  assert.equal(h.status, 0, h.stderr);
+  assert.equal(listCheckpoints(openRepo(dir)).length, 1);
+});

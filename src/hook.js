@@ -92,7 +92,14 @@ export function readStdin(timeoutMs = Number(process.env.SCRATCH_THAT_STDIN_TIME
       if (done) return;
       done = true;
       clearTimeout(timer);
-      process.stdin.destroy();
+      // Stop reading, but don't close stdin: destroy() closes fd 0 when
+      // stdin is a file (`hook claude < payload.json`) on Node 24 (macOS),
+      // the next pipe made to run git then gets fd 0, and libuv aborts when
+      // it closes that pipe end. Unref'd, a pipe left open can't keep the
+      // process alive.
+      process.stdin.removeAllListeners('data');
+      process.stdin.pause();
+      process.stdin.unref?.();
       resolve({ text: Buffer.concat(chunks).toString('utf8'), timedOut });
     };
     const timer = setTimeout(() => finish(true), timeoutMs);
