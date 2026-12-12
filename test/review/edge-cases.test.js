@@ -204,7 +204,7 @@ test('review: 24 concurrent hook processes all get distinct checkpoints and noth
   );
   const results = await Promise.all(runs);
   for (const r of results) {
-    assert.equal(r.code, 0);
+    assert.equal(r.code, 0, `a hook exited with ${r.code}:\n${r.errOut}`);
     assert.equal(r.out, '');
     assert.equal(r.errOut, '', r.errOut);
   }
