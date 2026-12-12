@@ -231,7 +231,8 @@ test('review: undo mid-rebase and on a detached HEAD leaves HEAD and rebase stat
   assert.equal(g(dir, 'rev-parse', 'HEAD'), head);
   // Interactive-style rebase stopped for edit.
   g(dir, 'checkout', '-q', 'main');
-  g(dir, '-c', 'sequence.editor=sed -i s/^pick/edit/', 'rebase', '-q', '-i', 'HEAD~1');
+  // `sed -i.bak` (suffix attached) works with both GNU and BSD (macOS) sed.
+  g(dir, '-c', 'sequence.editor=sed -i.bak s/^pick/edit/', 'rebase', '-q', '-i', 'HEAD~1');
   const gitDir = g(dir, 'rev-parse', '--absolute-git-dir').trim();
   assert.ok(fs.existsSync(path.join(gitDir, 'rebase-merge')));
   turn(dir, 'rebase edit', () => write(dir, 'b.txt', '2\n'));

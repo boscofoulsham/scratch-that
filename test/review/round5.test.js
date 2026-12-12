@@ -264,6 +264,16 @@ test('R5: an apply that fails before changing anything leaves no "stopped part w
   assert.equal(state.applying, undefined);
 });
 
+/** Is process `pid` stopped (state T)? /proc on Linux, ps elsewhere (macOS). Throws if it is gone. */
+function isStopped(pid) {
+  if (fs.existsSync('/proc/self/stat')) {
+    return /^\S+\s+\S+\s+T/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/\(.*\)/, 'x'));
+  }
+  const r = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  if (r.status !== 0 || !r.stdout.trim()) throw new Error(`process ${pid} is gone`);
+  return /^T/.test(r.stdout.trim());
+}
+
 test('R5: an undo that is paused (SIGSTOP), not dead, is not reported as stopped; once killed it is', T, async () => {
   const template = fixture();
   const dir = copyRepo(template, tmpDir());
@@ -292,7 +302,7 @@ process.exitCode = await cmdUndo({ cwd: process.argv[2], yes: true });
     for (let i = 0; i < 600 && !stopped; i++) {
       await new Promise((r) => setTimeout(r, 100));
       try {
-        stopped = /^\S+\s+\S+\s+T/.test(fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').replace(/\(.*\)/, 'x'));
+        stopped = isStopped(child.pid);
       } catch {
         break;
       }

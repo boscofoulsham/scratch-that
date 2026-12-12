@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { makeRepo, write, read, exists, g, tree, tmpDir, CLI } from '../helpers.js';
+import { makeRepo, write, read, g, tree, tmpDir, CLI } from '../helpers.js';
 import { openRepo, listCheckpoints, snapshot } from '../../src/repo.js';
 import { cmdUndo } from '../../src/commands.js';
 import { turn, undo, redo, quiet, readMaybe } from './_util.js';
@@ -265,10 +265,14 @@ test('R2: case-only rename with core.ignorecase=true (simulated on a case-sensit
     fs.renameSync(path.join(dir, 'Notes.md'), path.join(dir, 'notes.md'));
     write(dir, 'notes.md', 'v2\n');
   });
+  // Names as readdir gives them: on a case-insensitive disk (macOS)
+  // `notes.md` and `Notes.md` are the same file, so existsSync can't tell.
+  const names = () => fs.readdirSync(dir).filter((n) => n.toLowerCase() === 'notes.md');
   assert.equal((await undo(dir)).code, 0);
+  assert.deepEqual(names(), ['Notes.md']);
   assert.equal(read(dir, 'Notes.md'), 'v1\n');
-  assert.equal(exists(dir, 'notes.md'), false);
   assert.equal((await redo(dir)).code, 0);
+  assert.deepEqual(names(), ['notes.md']);
   assert.equal(read(dir, 'notes.md'), 'v2\n');
 });
 
