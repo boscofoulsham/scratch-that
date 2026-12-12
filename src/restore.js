@@ -880,16 +880,22 @@ class Apply {
     fs.copyFileSync(stageFile, name, fs.constants.COPYFILE_EXCL);
   }
 
-  /** Save anything kept, then remove this run's trash folder. */
+  /**
+   * Save anything kept, then remove this run's trash folder. If something
+   * kept could not be saved, the trash folder stays, so the next command
+   * tries again (recoverInterrupted); nothing in it is deleted.
+   */
   finish(meta) {
-    const checkpoints = this.rescued.length ? saveRescued(this.repo, this.savedTree, this.rescued, meta) : [];
-    fs.rmSync(this.dir, { recursive: true, force: true });
-    try {
-      fs.rmdirSync(path.dirname(this.dir));
-    } catch {
-      /* other runs' folders are still there */
+    const res = this.rescued.length ? saveRescued(this.repo, this.savedTree, this.rescued, meta) : { checkpoints: [], saved: [], unsaved: [] };
+    if (!res.unsaved.length) {
+      fs.rmSync(this.dir, { recursive: true, force: true });
+      try {
+        fs.rmdirSync(path.dirname(this.dir));
+      } catch {
+        /* other runs' folders are still there */
+      }
     }
-    return checkpoints;
+    return res;
   }
 }
 
@@ -900,7 +906,9 @@ class Apply {
  * Directories in `keepDirs` are never removed. The user's index and HEAD are
  * not touched. See class Apply for how nothing is ever lost.
  *
- * Returns { rescued: [paths], skipped: [{ path, reason }], checkpoints }.
+ * Returns { rescued: [paths saved in `checkpoints`], unsaved: [{ rel, file }],
+ * skipped: [{ path, reason }], checkpoints }. `unsaved` are files that changed
+ * while this ran and could not be saved: they are left where they are.
  * On failure throws, with err.touched (false: the work tree was not changed)
  * and err.result.
  */
@@ -950,15 +958,15 @@ function runApply(op, todo, keepDirs, meta) {
   } catch {
     /* the paths it uses are absolute */
   }
-  let checkpoints = [];
+  let saved = { checkpoints: [], saved: [], unsaved: [] };
   try {
-    checkpoints = op.finish(meta);
+    saved = op.finish(meta);
   } catch (e) {
     const msg = `could not save the files that changed while this ran (${e.message}). They are kept in ${op.dir}`;
     if (failure) failure.message += `; also ${msg}`;
     else failure = new Error(msg);
   }
-  const result = { rescued: op.rescued.map((s) => s.rel), skipped: op.skipped, checkpoints };
+  const result = { rescued: saved.saved, unsaved: saved.unsaved, skipped: op.skipped, checkpoints: saved.checkpoints };
   if (failure) {
     failure.touched = op.touched;
     failure.result = result;
@@ -971,10 +979,19 @@ function runApply(op, todo, keepDirs, meta) {
  * Save files kept aside as one or more "rescued" checkpoints: `baseTree`
  * (the safety checkpoint) with each kept file's raw bytes in place. A path
  * kept twice (moved aside, then something new saved there and moved aside
- * too) goes into a second checkpoint, so no version is dropped.
+ * too) goes into a second checkpoint, so no version is dropped. So does a
+ * path kept together with a path inside it (w and w/made.txt): git can't
+ * hold a file and a folder of the same name in one tree.
+ *
+ * A kept copy is deleted only once its path and bytes are checked to be in
+ * a checkpoint made here, and only if it still holds those bytes. Anything
+ * else stays where it is and is listed in `unsaved`.
+ *
+ * Returns { checkpoints, saved: [paths], unsaved: [{ rel, file }] }.
  */
 export function saveRescued(repo, baseTree, slots, meta = {}) {
   const base = baseTree || emptyTree(repo);
+  const algo = algoOf(repo);
   let baseEntries = new Map();
   try {
     baseEntries = treeEntries(repo, base);
@@ -983,11 +1000,13 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
   }
   const records = [];
   const plain = [];
+  const slotOf = new Map(); // record -> the slot it came from
   for (const s of slots) {
     if (s.stored) {
       records.push(s); // already stored in git while its folder was pinned (Apply.keep)
+      slotOf.set(s, s);
       // Still reachable here but written to since: save those bytes too.
-      if (!lstat(s.file) || sameAs(s.file, s, algoOf(repo))) continue;
+      if (!lstat(s.file) || sameAs(s.file, s, algo)) continue;
     }
     const st = lstat(s.file);
     if (!st) continue;
@@ -997,35 +1016,53 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
         input: fs.readlinkSync(s.file, { encoding: 'buffer' }),
         shielded: true,
       }).trim();
-      records.push({ ...s, stored: false, mode: '120000', sha });
+      const r = { ...s, stored: false, mode: '120000', sha };
+      records.push(r);
+      slotOf.set(r, s);
     } else if (st.isFile()) {
-      plain.push({ ...s, stored: false, mode: st.mode & 0o111 ? '100755' : '100644' });
+      plain.push({ rec: { ...s, stored: false, mode: st.mode & 0o111 ? '100755' : '100644' }, slot: s });
     }
   }
   for (let i = 0; i < plain.length; i += 200) {
     const chunk = plain.slice(i, i + 200);
     // --no-filters: the bytes exactly as they are, whatever the attributes say.
-    const ids = git(['hash-object', '-w', '--no-filters', '--', ...chunk.map((p) => p.file)], {
+    const ids = git(['hash-object', '-w', '--no-filters', '--', ...chunk.map((p) => p.rec.file)], {
       cwd: repo.top,
       shielded: true,
     })
       .trim()
       .split('\n');
-    chunk.forEach((p, j) => records.push({ ...p, sha: ids[j] }));
+    chunk.forEach((p, j) => {
+      const r = { ...p.rec, sha: ids[j] };
+      records.push(r);
+      slotOf.set(r, p.slot);
+    });
   }
-  const zero = '0'.repeat(algoOf(repo) === 'sha256' ? 64 : 40);
+  const zero = '0'.repeat(algo === 'sha256' ? 64 : 40);
   const checkpoints = [];
+  const inCheckpoint = new Set(); // records whose path and bytes are in a checkpoint made here
   let left = records;
   while (left.length) {
-    const seen = new Set();
+    // One checkpoint can hold each path once, and never a path together with
+    // a path inside it (a file `w` and `w/made.txt`): the index would keep
+    // only one of them. Anything that clashes waits for the next checkpoint.
     const now = [];
     const later = [];
+    const taken = new Set(); // paths in `now`
+    const folders = new Set(); // every folder above a path in `now`
     for (const r of left) {
-      if (seen.has(r.rel)) later.push(r);
-      else now.push(r);
-      seen.add(r.rel);
+      const parts = r.rel.split('/');
+      const above = parts.slice(1).map((_, k) => parts.slice(0, k + 1).join('/'));
+      if (taken.has(r.rel) || folders.has(r.rel) || above.some((a) => taken.has(a))) {
+        later.push(r);
+        continue;
+      }
+      now.push(r);
+      taken.add(r.rel);
+      for (const a of above) folders.add(a);
     }
     const idx = path.join(repo.stateDir, `rescue-index.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
+    let tree;
     try {
       const env = { GIT_INDEX_FILE: idx };
       git(['read-tree', base], { cwd: repo.top, env, shielded: true });
@@ -1041,27 +1078,48 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
         input += `${r.mode} ${r.sha}\t${r.rel}\0`;
       }
       git(['update-index', '-z', '--index-info'], { cwd: repo.top, env, input, shielded: true });
-      const tree = git(['write-tree'], { cwd: repo.top, env, shielded: true }).trim();
-      checkpoints.push(
-        createCheckpoint(
-          repo,
-          { kind: 'rescued', agent: 'scratch-that', note: meta.note || 'files that changed while undo/redo/restore ran', paths: now.map((r) => r.rel).slice(0, 100) },
-          tree,
-        ),
-      );
+      tree = git(['write-tree'], { cwd: repo.top, env, shielded: true }).trim();
     } finally {
       fs.rmSync(idx, { force: true });
       fs.rmSync(`${idx}.lock`, { force: true });
     }
+    // Check, don't assume: each kept file must be in the tree by its path.
+    const written = treeEntries(repo, tree);
+    const there = now.filter((r) => {
+      const e = written.get(r.rel);
+      return e && e.sha === r.sha && e.mode === r.mode;
+    });
+    if (there.length) {
+      checkpoints.push(
+        createCheckpoint(
+          repo,
+          { kind: 'rescued', agent: 'scratch-that', note: meta.note || 'files that changed while undo/redo/restore ran', paths: there.map((r) => r.rel).slice(0, 100) },
+          tree,
+        ),
+      );
+      for (const r of there) inCheckpoint.add(r);
+    }
     left = later;
   }
+  // Delete a kept copy only if the bytes it holds now are in a checkpoint
+  // made above (it may have been written to since it was hashed).
+  const byFile = new Map();
   for (const r of records) {
-    // A file stored earlier is deleted only if it still holds what was stored
-    // (and is still reachable by this path).
-    if (r.stored && !sameAs(r.file, { mode: r.mode, sha: r.sha }, algoOf(repo))) continue;
-    fs.rmSync(r.file, { force: true });
+    if (!byFile.has(r.file)) byFile.set(r.file, []);
+    byFile.get(r.file).push(r);
   }
-  return checkpoints;
+  const unsaved = [];
+  for (const [file, rs] of byFile) {
+    if (!lstat(file)) {
+      // Out of reach now (its folder moved): fine if its bytes are saved.
+      if (!rs.some((r) => inCheckpoint.has(r))) unsaved.push({ rel: rs[0].rel, file });
+      continue;
+    }
+    if (rs.some((r) => inCheckpoint.has(r) && sameAs(file, { mode: r.mode, sha: r.sha }, algo))) fs.rmSync(file, { force: true });
+    else unsaved.push({ rel: rs[0].rel, file });
+  }
+  const savedSlots = new Set([...inCheckpoint].map((r) => slotOf.get(r)));
+  return { checkpoints, saved: slots.filter((s) => savedSlots.has(s)).map((s) => s.rel), unsaved };
 }
 
 function listTrash(base, rel, out) {
@@ -1082,7 +1140,8 @@ function listTrash(base, rel, out) {
  * An undo/redo/restore that was killed part way leaves its trash folder
  * behind. Files in it whose bytes are in that run's safety checkpoint are
  * deleted; anything else is saved as a "rescued" checkpoint. Call only while
- * holding the apply lock. Returns [{ id, kept, checkpoints }].
+ * holding the apply lock. Returns [{ id, kept, checkpoints, unsaved }]; a
+ * trash folder with anything unsaved stays, to be tried again next time.
  */
 export function recoverInterrupted(repo) {
   const root = path.join(repo.stateDir, 'trash');
@@ -1129,11 +1188,11 @@ export function recoverInterrupted(repo) {
       fs.rmSync(s.file, { force: true });
       return false;
     });
-    const checkpoints = kept.length
+    const res = kept.length
       ? saveRescued(repo, info.savedTree, kept, { note: `files left by an interrupted undo/redo/restore (${name})` })
-      : [];
-    fs.rmSync(dir, { recursive: true, force: true });
-    found.push({ id: name, kept: kept.map((s) => s.rel), checkpoints });
+      : { checkpoints: [], saved: [], unsaved: [] };
+    if (!res.unsaved.length) fs.rmSync(dir, { recursive: true, force: true });
+    found.push({ id: name, kept: res.saved, checkpoints: res.checkpoints, unsaved: res.unsaved });
   }
   try {
     fs.rmdirSync(root);

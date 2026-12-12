@@ -251,15 +251,25 @@ function acquireLock(repo) {
 /** Tell the user about files saved from an undo/redo/restore that was killed part way. */
 function reportRecovered(found) {
   for (const f of found) {
-    if (!f.checkpoints.length) continue;
-    const ids = f.checkpoints.map((cp) => cp.seq).join(', ');
-    err(
-      c.yellow(
-        `An earlier undo/redo/restore was stopped part way. ${f.kept.length} file(s) it had moved aside ` +
-          `(e.g. ${f.kept[0]}) are saved as checkpoint ${ids}; \`npx scratch-that restore ${f.checkpoints[0].seq}\` brings them back.`,
-      ),
-    );
+    if (f.checkpoints.length) {
+      const ids = f.checkpoints.map((cp) => cp.seq).join(', ');
+      err(
+        c.yellow(
+          `An earlier undo/redo/restore was stopped part way. ${f.kept.length} file(s) it had moved aside ` +
+            `(e.g. ${f.kept[0]}) are saved as checkpoint ${ids}; \`npx scratch-that restore ${f.checkpoints[0].seq}\` brings them back.`,
+        ),
+      );
+    }
+    unsavedNote(f.unsaved);
   }
+}
+
+/** Files that changed while an apply ran and could not be saved: say where they are. */
+function unsavedNote(unsaved = []) {
+  if (!unsaved.length) return;
+  err(c.yellow(`\n${unsaved.length} file(s) changed while this ran and could not be saved as a checkpoint. They were not deleted; they are here:`));
+  for (const u of unsaved.slice(0, 20)) err(c.yellow(`  ${u.rel}  (at ${u.file})`));
+  err(c.yellow('The next scratch-that command (e.g. `npx scratch-that list`) tries to save them again.'));
 }
 
 /** If an earlier run was killed mid-apply, save what it left in the trash. */
@@ -477,7 +487,10 @@ function applyLocked(repo, { pl, target, targetTree, force, saveKind, saveMeta, 
       return 1;
     }
     err(c.red(`\nStopped part way: ${e.message}`));
-    if (e.result) rescuedNote(e.result);
+    if (e.result) {
+      rescuedNote(e.result);
+      unsavedNote(e.result.unsaved);
+    }
     if (saveKind === 'redo') {
       err(`Nothing is lost. Run \`npx scratch-that redo\` to finish it, or \`npx scratch-that restore ${saved.seq}\` to put the files back exactly as they were before it.`);
     } else {
@@ -515,13 +528,14 @@ Applied, but could not check the result afterwards (${e.message}).`));
     for (const line of describeChanges(left)) err(line);
   }
   rescuedNote(result);
+  unsavedNote(result.unsaved);
   if (result.checkpoints.length) {
     out(`\nThe files as they were before this ran are saved as checkpoint ${saved.seq}; \`npx scratch-that restore ${saved.seq}\` brings them back.`);
   } else {
     out(`\nEvery file this changed was saved first, as checkpoint ${saved.seq}; \`npx scratch-that restore ${saved.seq}\` brings them back.`);
   }
   if (doneMessage) out(doneMessage);
-  return result.skipped.length ? 1 : 0;
+  return result.skipped.length || result.unsaved.length ? 1 : 0;
 }
 
 /** Explain files that changed while the apply ran and were moved aside, not overwritten. */
