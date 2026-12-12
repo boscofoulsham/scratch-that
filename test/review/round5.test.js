@@ -351,7 +351,7 @@ test('R5: migration with a clash keeps every old checkpoint visible, none overwr
 // .git on another file system (EXDEV: the file is parked beside the original
 // as .<name>.scratch-that-…), a save lands just before it is moved, and the
 // folder is swapped for a symlink right after: is the parked file saved?
-test('R5-L1: EXDEV park + an editor save + folder swapped for a symlink: the saved bytes end up in a checkpoint or are reported', { ...T, todo: 'R5-L1: a parked (.<name>.scratch-that-…) file is saved later by its absolute path, which no longer reaches it once the folder is moved or swapped; it stays on disk, hidden, in no checkpoint' }, async () => {
+test('R5-L1: EXDEV park + an editor save + folder swapped for a symlink: the saved bytes end up in a checkpoint or are reported', T, async () => {
   const dir = fixture();
   const outside = outsideFolder();
   const outsideBefore = fullTree(outside);
@@ -394,6 +394,64 @@ test('R5-L1: EXDEV park + an editor save + folder swapped for a symlink: the sav
   const parked = fs.readdirSync(path.join(dir, 'w.moved')).filter((n) => n.includes('scratch-that'));
   assert.ok(inCheckpoint, `the user's save is in no checkpoint (left on disk as w.moved/${parked.join(', ')}, output:\n${r.output})`);
 });
+
+// The same EXDEV park + editor save, with the folder left where it is: the
+// save is in a rescued checkpoint, reported, and no parked file is left.
+// Then the same again, with the parked file written to after it was stored
+// (a program still holding it open): those later bytes are saved too.
+for (const late of [false, true]) {
+  test(`R5-L1: EXDEV park + an editor save${late ? ' + a later write to the parked file' : ''}, folder not moved: saved, reported, nothing parked left`, T, async () => {
+    const dir = fixture();
+    const parkedDir = path.join(dir, 'w');
+    const realRename = fs.renameSync;
+    const realLink = fs.linkSync;
+    let phase = 0;
+    fs.renameSync = function (from, to) {
+      const f = String(from);
+      const t = String(to);
+      if (path.isAbsolute(t) && t.includes(`${path.sep}trash${path.sep}`) && !path.isAbsolute(f)) {
+        if (f === 'a.txt' && phase === 0) {
+          phase = 1;
+          fs.writeFileSync('a.txt.tmp', 'USER SAVE JUST BEFORE THE MOVE\n');
+          realRename.call(this, 'a.txt.tmp', 'a.txt');
+        }
+        throw Object.assign(new Error('EXDEV: simulated'), { code: 'EXDEV' });
+      }
+      const r = realRename.call(this, from, to);
+      if (phase === 1 && f === 'a.txt' && t.startsWith('.a.txt.scratch-that-')) phase = 2;
+      return r;
+    };
+    // A later step of the same apply (b.txt is linked in after a.txt is done).
+    fs.linkSync = function (from, to) {
+      if (late && phase === 2 && String(to) === 'b.txt') {
+        phase = 3;
+        const parked = fs.readdirSync(parkedDir).filter((n) => n.startsWith('.a.txt.scratch-that-'));
+        assert.equal(parked.length, 1);
+        fs.writeFileSync(path.join(parkedDir, parked[0]), 'WRITTEN AFTER IT WAS PARKED\n');
+      }
+      return realLink.call(this, from, to);
+    };
+    let r;
+    try {
+      r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+    } finally {
+      fs.renameSync = realRename;
+      fs.linkSync = realLink;
+    }
+    assert.equal(phase, late ? 3 : 2, 'the scenario did not happen');
+    assert.equal(r.code, 0, r.output);
+    assert.match(r.output, /changed while this ran/);
+    assert.equal(fs.readFileSync(path.join(dir, 'w/a.txt'), 'utf8'), 'a1\n');
+    const versions = new Set();
+    for (const cp of listCheckpoints(openRepo(dir))) {
+      versions.add(spawnSync('git', ['show', `${cp.tree}:w/a.txt`], { cwd: dir, encoding: 'utf8' }).stdout);
+    }
+    const want = late ? 'WRITTEN AFTER IT WAS PARKED\n' : 'USER SAVE JUST BEFORE THE MOVE\n';
+    assert.ok(versions.has(want), `${JSON.stringify(want)} is in no checkpoint\n${r.output}`);
+    const left = fs.readdirSync(parkedDir).filter((n) => n.includes('scratch-that'));
+    assert.deepEqual(left, [], 'a parked file was left behind');
+  });
+}
 
 test('R5: after a successful undo, nothing is reported as stopped and a second undo steps one more turn back', T, async () => {
   const dir = makeRepo();

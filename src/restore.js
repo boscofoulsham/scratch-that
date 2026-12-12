@@ -641,13 +641,61 @@ class Apply {
   settle(slot) {
     const file = slot.local || slot.file;
     if (sameAs(file, this.saved.get(slot.rel), this.algo)) fs.rmSync(file, { force: true });
-    else this.rescued.push(slot);
+    else this.keep(slot);
     delete slot.local;
+  }
+
+  /**
+   * Keep a moved file: it is saved as a rescued checkpoint at the end. A file
+   * parked beside the original (EXDEV) is stored in git right now, by its
+   * name in the pinned folder: its absolute path may no longer reach it by
+   * the end (the folder moved, or swapped for a symlink). The parked file
+   * itself stays until that checkpoint exists.
+   */
+  keep(slot) {
+    if (slot.local) {
+      try {
+        Object.assign(slot, this.store(slot.local), { stored: true });
+      } catch {
+        /* saved by its absolute path at the end, as before */
+      }
+    }
+    this.rescued.push(slot);
+  }
+
+  /** Write the file or symlink `name` in the pinned folder to git: { sha, mode }. */
+  store(name) {
+    const st = fs.lstatSync(name);
+    if (st.isSymbolicLink()) {
+      const sha = git(['hash-object', '-w', '--stdin'], {
+        cwd: this.repo.top,
+        input: fs.readlinkSync(name, { encoding: 'buffer' }),
+        shielded: true,
+      }).trim();
+      return { sha, mode: '120000' };
+    }
+    if (!st.isFile()) throw new Error(`${name} is not a file`);
+    const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+    const fd = fs.openSync(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) throw new Error(`${name} is not a file`);
+      // The open file is git's stdin: streamed, so a large file is fine.
+      const sha = git(['hash-object', '-w', '--no-filters', '--stdin'], {
+        cwd: this.repo.top,
+        stdio: [fd, 'pipe', 'pipe'],
+        shielded: true,
+      }).trim();
+      return { sha, mode: fst.mode & 0o111 ? '100755' : '100644' };
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   /** Put a moved file back as `name` in the pinned folder, never over something new. */
   putBack(slot, name) {
-    const file = slot.local || slot.file;
+    const local = slot.local;
+    const file = local || slot.file;
     delete slot.local;
     try {
       const st = fs.lstatSync(file);
@@ -666,7 +714,10 @@ class Apply {
     } catch {
       /* keep it */
     }
-    this.rescued.push(slot); // couldn't put it back: keep it, it gets saved
+    // Couldn't put it back: keep it, it gets saved.
+    slot.local = local;
+    this.keep(slot);
+    delete slot.local;
   }
 
   /** Remove the folders above `rel` that are now empty, except `keepDirs`. */
@@ -933,6 +984,11 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
   const records = [];
   const plain = [];
   for (const s of slots) {
+    if (s.stored) {
+      records.push(s); // already stored in git while its folder was pinned (Apply.keep)
+      // Still reachable here but written to since: save those bytes too.
+      if (!lstat(s.file) || sameAs(s.file, s, algoOf(repo))) continue;
+    }
     const st = lstat(s.file);
     if (!st) continue;
     if (st.isSymbolicLink()) {
@@ -941,9 +997,9 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
         input: fs.readlinkSync(s.file, { encoding: 'buffer' }),
         shielded: true,
       }).trim();
-      records.push({ ...s, mode: '120000', sha });
+      records.push({ ...s, stored: false, mode: '120000', sha });
     } else if (st.isFile()) {
-      plain.push({ ...s, mode: st.mode & 0o111 ? '100755' : '100644' });
+      plain.push({ ...s, stored: false, mode: st.mode & 0o111 ? '100755' : '100644' });
     }
   }
   for (let i = 0; i < plain.length; i += 200) {
@@ -999,7 +1055,12 @@ export function saveRescued(repo, baseTree, slots, meta = {}) {
     }
     left = later;
   }
-  for (const r of records) fs.rmSync(r.file, { force: true });
+  for (const r of records) {
+    // A file stored earlier is deleted only if it still holds what was stored
+    // (and is still reachable by this path).
+    if (r.stored && !sameAs(r.file, { mode: r.mode, sha: r.sha }, algoOf(repo))) continue;
+    fs.rmSync(r.file, { force: true });
+  }
   return checkpoints;
 }
 
