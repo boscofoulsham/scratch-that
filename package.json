@@ -1,6 +1,6 @@
 {
   "name": "scratch-that",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Automatic checkpoints of your working tree on every coding-agent turn, and a one-command undo.",
   "type": "module",
   "bin": {
