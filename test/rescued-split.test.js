@@ -200,8 +200,12 @@ test('a kept file that does not end up in the rescued checkpoint is not deleted,
   const oldPath = process.env.PATH;
   process.env.PATH = `${shim}${path.delimiter}${oldPath}`;
   let r;
+  let again;
   try {
     r = await quiet(() => cmdUndo({ cwd: dir, yes: true }));
+    fs.renameSync = rn;
+    // The next command, with git still broken: tried again, still kept.
+    again = await quiet(() => cmdList({ cwd: dir }));
   } finally {
     process.env.PATH = oldPath;
     fs.renameSync = rn;
@@ -215,6 +219,8 @@ test('a kept file that does not end up in the rescued checkpoint is not deleted,
   const at = /notes\.txt {2}\(at (.*)\)/.exec(r.output);
   assert.ok(at, r.output);
   assert.equal(fs.readFileSync(at[1], 'utf8'), 'USER SAVE\n', 'the save was deleted');
+  assert.match(again.output, /1 file\(s\) changed while this ran and could not be saved/, again.output);
+  assert.equal(fs.readFileSync(at[1], 'utf8'), 'USER SAVE\n', 'the save was deleted by the next command');
   // With a working git, the next command saves it and cleans up.
   const l = await quiet(() => cmdList({ cwd: dir }));
   assert.match(l.output, /saved as checkpoint/);
