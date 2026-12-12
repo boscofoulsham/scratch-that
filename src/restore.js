@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { git, gitRaw } from './git.js';
 import { createCheckpoint, emptyTree } from './repo.js';
 import { procStart, stillRunning } from './proc.js';
+import { caseInsensitive, nameOnDisk } from './names.js';
 
 const GITLINK = '160000';
 
@@ -350,7 +351,18 @@ export function verifyRecoverable(repo, savedTree, p) {
   }
   const saved = treeEntries(repo, savedTree);
   const problems = [];
-  const check = (rel) => {
+  const ci = caseInsensitive(repo.top);
+  const listing = new Map();
+  const seen = new Set();
+  const check = (asked, fromDisk = false) => {
+    // On a case-insensitive disk, what is there may have another case
+    // (Notes.md for notes.md): check that file, under its own name.
+    const rel = ci && !fromDisk ? nameOnDisk(repo.top, asked, listing) : asked;
+    if (!rel) return;
+    if (rel !== asked) {
+      if (seen.has(rel)) return;
+      seen.add(rel);
+    }
     const abs = path.join(repo.top, rel);
     const st = lstat(abs);
     if (!st) return; // nothing there to lose
@@ -359,7 +371,7 @@ export function verifyRecoverable(repo, savedTree, p) {
       walk(repo.top, rel, inside);
       for (const e of inside) {
         if (e.nestedRepo) problems.push(`${e.path} (a nested git repo)`);
-        else check(e.path);
+        else check(e.path, true);
       }
       return;
     }
@@ -376,7 +388,6 @@ export function verifyRecoverable(repo, savedTree, p) {
     }
     if (id !== entry.sha) problems.push(`${rel} (changed after it was saved)`);
   };
-  const seen = new Set();
   for (const c of p.changes) {
     if (c.status === 'D' && p.keep.has(c.path)) continue;
     // The path itself, and any parent that is a file or symlink in the way.

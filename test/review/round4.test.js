@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { makeRepo, write, read, exists, g, tmpDir, cli, ROOT, CLI } from '../helpers.js';
 import { openRepo, listCheckpoints } from '../../src/repo.js';
+import { caseInsensitive } from '../../src/names.js';
 import { cmdUndo, cmdRedo, cmdList, cmdRestore } from '../../src/commands.js';
 import { turn, quiet } from './_util.js';
 import {
@@ -550,8 +551,10 @@ for (const ignorecase of ['false', 'true']) {
   });
 }
 
-test('R4: two names that differ only by case, with core.ignorecase=true on a case-sensitive disk: neither is lost', T, async () => {
+test('R4: two names that differ only by case, with core.ignorecase=true on a case-sensitive disk: neither is lost', T, async (t) => {
   const dir = makeRepo();
+  // On a case-insensitive disk (macOS) a.txt and A.txt are one file: this case can't happen there.
+  if (caseInsensitive(dir)) return t.skip('needs a case-sensitive disk');
   g(dir, 'config', 'core.ignorecase', 'true');
   write(dir, 'a.txt', 'lower original\n');
   turn(dir, 'agent adds A.txt and edits a.txt', () => {

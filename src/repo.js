@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { git, gitRaw, gitAtLeast, RAW_CONFIG } from './git.js';
+import { caseInsensitive, renamedByCase } from './names.js';
 
 export const REF_ROOT = 'refs/scratch-that';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -437,10 +438,24 @@ export function snapshot(repo, { forcePaths = [] } = {}) {
       return { status: 1, stderr: 'too many unreadable paths' };
     };
 
+    // On a case-insensitive disk, git keeps the name it first saw for a file
+    // (with core.ignorecase) or sees both names (without it). Either way a
+    // rename by case only (Readme.md -> README.md, Docs/ -> docs/) would not
+    // be recorded, so undo could not put the old name back. Drop those
+    // entries first: `git add --all` then adds them under their name now.
+    const ci = caseInsensitive(repo.top);
+    const dropRenamedByCase = () => {
+      const ls = run(['ls-files', '-z']);
+      if (ls.status !== 0) return; // a damaged index: the add below fails and starts again from empty
+      const stale = renamedByCase(repo.top, ls.stdout.split('\0').filter(Boolean));
+      if (stale.length) run(['update-index', '-z', '--force-remove', '--stdin'], { input: `${stale.join('\0')}\0` });
+    };
+
     let ok = false;
     let lastErr = '';
     for (const fromPrivate of [true, false]) {
       seed(fromPrivate);
+      if (ci && fromPrivate) dropRenamedByCase();
       const r = addWithSkips(['add', '--all']);
       if (r.status === 0) {
         ok = true;
