@@ -245,3 +245,44 @@ test('a kept copy written to after it was saved is not deleted: its newer bytes 
   assert.deepEqual(res.unsaved, [{ rel: 'k.txt', file }]);
   assert.ok(inCheckpoints(dir).has(`k.txt ${blob(Buffer.from('first\n'))} 100644`));
 });
+
+// A git that changes what a rescued checkpoint's tree holds for `k.txt`:
+// leaves it out, or stores it with another mode. Either way it is not saved
+// as it was, so it must be reported, never deleted. The copy may also be out
+// of reach by then (its folder moved): it is still reported.
+for (const how of ['left out', 'another mode', 'left out, copy out of reach']) {
+  test(`saveRescued: a kept file the checkpoint tree doesn't hold as it was (${how}) is listed as unsaved, not deleted`, { ...T, skip: !posix }, () => {
+    const dir = makeRepo();
+    const repo = openRepo(dir);
+    const base = snapshot(repo).tree;
+    const keepDir = tmpDir('kept-');
+    const file = path.join(keepDir, 'k');
+    fs.writeFileSync(file, 'kept bytes\n');
+    const sha = execFileSync('git', ['hash-object', '-w', file], { cwd: dir, encoding: 'utf8' }).trim();
+    const slot = how.includes('reach')
+      ? { rel: 'k.txt', file: path.join(keepDir, 'moved-away', 'k'), stored: true, sha, mode: '100644' }
+      : { rel: 'k.txt', file };
+    const shim = tmpDir();
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const change =
+      how === 'another mode'
+        ? `s=$("${realGit}" ls-files -s -- k.txt | cut -d' ' -f2); "${realGit}" update-index --cacheinfo "100755,$s,k.txt"`
+        : `"${realGit}" update-index --force-remove k.txt`;
+    fs.writeFileSync(
+      path.join(shim, 'git'),
+      `#!/bin/sh\ncase "$GIT_INDEX_FILE" in *rescue-index*) case "$*" in *write-tree*) ${change};; esac;; esac\nexec "${realGit}" "$@"\n`,
+    );
+    fs.chmodSync(path.join(shim, 'git'), 0o755);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${shim}${path.delimiter}${oldPath}`;
+    let res;
+    try {
+      res = saveRescued(repo, base, [slot]);
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    assert.deepEqual(res.unsaved, [{ rel: 'k.txt', file: slot.file }]);
+    assert.deepEqual(res.saved, []);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'kept bytes\n');
+  });
+}
